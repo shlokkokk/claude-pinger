@@ -4,12 +4,19 @@ import {
   verifyDiscordSignature,
   buildTelemetryEmbed,
   buildControlComponents,
+  buildQueueComponents,
   buildQueueEmbed,
   buildContextualAlert,
   buildTaskScheduledCard,
   buildTaskExecutedCard,
   buildTaskCompletedDisabledCard,
   buildDigestEmbed,
+  COMMANDS_REGISTRY,
+  buildCommandOverviewEmbed,
+  buildCommandDetailEmbed,
+  buildCommandComponents,
+  getDiscordCommandDefinitions,
+  registerDiscordSlashCommands,
   DISCORD_COLORS
 } from '../src/discord.js';
 import { sendNotification, pingClaudeAccount } from '../src/index.js';
@@ -63,14 +70,30 @@ describe('Discord Bot & Interactions Engine', () => {
     // Row 2: Queue controls
     const r2 = rows[1].components;
     assert.ok(r2.some(b => b.custom_id === 'open_schedule_modal'));
+    assert.ok(r2.some(b => b.custom_id === 'view_queue'));
     assert.ok(r2.some(b => b.custom_id === 'force_run_next' && b.disabled === false));
-    assert.ok(r2.some(b => b.custom_id === 'prune_stale_chats'));
-    assert.ok(r2.some(b => b.custom_id === 'clear_history'));
-    assert.ok(r2.some(b => b.custom_id === 'refresh_status'));
+    assert.ok(r2.some(b => b.custom_id === 'prompt_clean_chats'));
+    assert.ok(r2.some(b => b.custom_id === 'prompt_clear_history'));
 
-    // Row 3: Link buttons
+    // Row 3: Link & control buttons
     const r3 = rows[2].components;
+    assert.ok(r3.some(b => b.custom_id === 'refresh_status'));
     assert.ok(r3.some(b => b.style === 5 && b.url.includes('workers.dev')));
+  });
+
+  test('buildQueueComponents generates dedicated queue management buttons', () => {
+    const rows = buildQueueComponents(sampleAccounts, true, true);
+    assert.equal(rows.length, 2);
+
+    const r1 = rows[0].components;
+    assert.ok(r1.some(b => b.custom_id === 'open_schedule_modal'));
+    assert.ok(r1.some(b => b.custom_id === 'force_run_next' && b.disabled === false));
+    assert.ok(r1.some(b => b.custom_id === 'prompt_clear_history' && b.disabled === false));
+    assert.ok(r1.some(b => b.custom_id === 'refresh_status'));
+    assert.ok(r1.some(b => b.custom_id === 'view_queue'));
+
+    const r2 = rows[1].components;
+    assert.ok(r2.some(b => b.style === 5 && b.url.includes('workers.dev')));
   });
 
   test('buildContextualAlert does NOT attach redundant Ping Now button on success', () => {
@@ -300,6 +323,130 @@ describe('Discord Bot & Interactions Engine', () => {
       assert.ok(result.success);
       assert.ok(capturedBody?.includes('sk-ant-sid02-fresh-kv-key-67890'), 'Should send fresh KV key to Browserless, not stale env key');
       assert.ok(!capturedBody?.includes('sk-ant-sid01-stale-env-key-12345'), 'Must NOT send stale env key');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test('COMMANDS_REGISTRY contains comprehensive command metadata without missing fields', () => {
+    assert.ok(COMMANDS_REGISTRY.status);
+    assert.ok(COMMANDS_REGISTRY.ping);
+    assert.ok(COMMANDS_REGISTRY.schedule);
+    assert.ok(COMMANDS_REGISTRY.queue_list);
+    assert.ok(COMMANDS_REGISTRY.queue_add);
+    assert.ok(COMMANDS_REGISTRY.queue_run);
+    assert.ok(COMMANDS_REGISTRY.queue_clear);
+    assert.ok(COMMANDS_REGISTRY.digest);
+    assert.ok(COMMANDS_REGISTRY.controls);
+
+    for (const [key, cmd] of Object.entries(COMMANDS_REGISTRY)) {
+      assert.equal(cmd.id, key);
+      assert.ok(cmd.name);
+      assert.ok(cmd.syntax);
+      assert.ok(cmd.category);
+      assert.ok(cmd.summary);
+      assert.ok(cmd.description);
+      assert.ok(Array.isArray(cmd.parameters));
+      assert.ok(Array.isArray(cmd.workflow));
+      assert.ok(Array.isArray(cmd.edgeCases));
+    }
+  });
+
+  test('buildCommandOverviewEmbed formats clean, spacious directory without compacted walls of text', () => {
+    const embed = buildCommandOverviewEmbed();
+    assert.equal(embed.title, 'AUTOPILOT COMMAND DIRECTORY');
+    assert.equal(embed.color, DISCORD_COLORS.TELEMETRY);
+    assert.ok(embed.description.includes('Operations Manual') || embed.description.includes('Core documentation'));
+    assert.ok(embed.fields.some(f => f.name.includes('KEEP-ALIVE') && f.value.includes('/ping')));
+    assert.ok(embed.fields.some(f => f.name.includes('TASK AUTOPILOT') && f.value.includes('/schedule')));
+    assert.ok(embed.fields.some(f => f.name.includes('INTERACTIVE CONTROLS')));
+  });
+
+  test('buildCommandDetailEmbed renders full specification with syntax, workflow, and edge cases', () => {
+    const detail = buildCommandDetailEmbed('ping');
+    assert.ok(detail.title.includes('/PING'));
+    assert.equal(detail.color, DISCORD_COLORS.TELEMETRY);
+    assert.ok(detail.fields.some(f => f.name === 'SYNTAX & USAGE' && f.value.includes('/ping')));
+    assert.ok(detail.fields.some(f => f.name === 'PARAMETERS & INPUTS'));
+    assert.ok(detail.fields.some(f => f.name === 'EDGE EXECUTION WORKFLOW'));
+    assert.ok(detail.fields.some(f => f.name === 'EDGE CASES & SAFEGUARDS' && f.value.includes('Duplicate Chat Cleanup')));
+  });
+
+  test('buildCommandComponents provides String Select Menu and interactive navigation buttons', () => {
+    const [selectRow, navRow] = buildCommandComponents('ping');
+    assert.equal(selectRow.type, 1);
+    const selectMenu = selectRow.components[0];
+    assert.equal(selectMenu.type, 3);
+    assert.equal(selectMenu.custom_id, 'select_command_guide');
+    assert.ok(selectMenu.options.length >= 9);
+    assert.ok(selectMenu.options.some(o => o.value === 'ping' && o.default === true));
+
+    assert.equal(navRow.type, 1);
+    assert.ok(navRow.components.some(b => b.custom_id === 'cmd_guide_all'));
+    assert.ok(navRow.components.some(b => b.custom_id === 'refresh_status'));
+    assert.ok(navRow.components.some(b => b.custom_id === 'view_queue'));
+    assert.ok(navRow.components.some(b => b.style === 5 && b.url.includes('workers.dev')));
+  });
+
+  test('getDiscordCommandDefinitions returns complete payload matching Discord API spec', () => {
+    const definitions = getDiscordCommandDefinitions();
+    assert.ok(Array.isArray(definitions));
+    assert.ok(definitions.length >= 6);
+
+    const names = definitions.map(d => d.name);
+    assert.ok(names.includes('commands'));
+    assert.ok(names.includes('status'));
+    assert.ok(names.includes('ping'));
+    assert.ok(names.includes('queue'));
+    assert.ok(names.includes('schedule'));
+    assert.ok(names.includes('digest'));
+
+    const cmdGuide = definitions.find(d => d.name === 'commands');
+    assert.ok(cmdGuide.options);
+    const cmdOpt = cmdGuide.options.find(o => o.name === 'command');
+    assert.equal(cmdOpt.type, 3);
+    assert.equal(cmdOpt.autocomplete, true);
+
+    const queueCmd = definitions.find(d => d.name === 'queue');
+    assert.ok(queueCmd.options.some(sub => sub.name === 'list'));
+    assert.ok(queueCmd.options.some(sub => sub.name === 'run'));
+    assert.ok(queueCmd.options.some(sub => sub.name === 'clear'));
+    assert.ok(queueCmd.options.some(sub => sub.name === 'add'));
+  });
+
+  test('registerDiscordSlashCommands handles missing credentials cleanly', async () => {
+    const res = await registerDiscordSlashCommands({});
+    assert.equal(res.success, false);
+    assert.ok(res.error.includes('DISCORD_BOT_TOKEN'));
+  });
+
+  test('registerDiscordSlashCommands performs REST PUT calls with mocked fetch', async () => {
+    const originalFetch = globalThis.fetch;
+    const calls = [];
+    globalThis.fetch = async (url, opts) => {
+      calls.push({ url, opts });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [{ id: 'mock_cmd_1', name: 'commands' }]
+      };
+    };
+
+    try {
+      const mockEnv = {
+        DISCORD_BOT_TOKEN: 'mock_token',
+        DISCORD_APP_ID: 'mock_app_123',
+        DISCORD_GUILD_ID: 'mock_guild_456'
+      };
+
+      const result = await registerDiscordSlashCommands(mockEnv);
+      assert.equal(result.success, true);
+      assert.equal(result.appId, 'mock_app_123');
+      assert.equal(calls.length, 2); // 1 guild PUT, 1 global PUT
+      assert.ok(calls[0].url.includes('/guilds/mock_guild_456/commands'));
+      assert.ok(calls[1].url.includes('/applications/mock_app_123/commands'));
+      assert.equal(calls[0].opts.method, 'PUT');
+      assert.equal(calls[0].opts.headers.Authorization, 'Bot mock_token');
     } finally {
       globalThis.fetch = originalFetch;
     }
