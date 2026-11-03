@@ -134,32 +134,44 @@ export function buildControlComponents(accounts, hasQueuedTasks = false) {
     },
     {
       type: 2,
+      style: 2, // Secondary (Grey)
+      label: 'View Tasks',
+      custom_id: 'view_queue'
+    },
+    {
+      type: 2,
       style: 3, // Success (Green)
-      label: 'Force Run Next',
+      label: 'Run Next Task',
       custom_id: 'force_run_next',
       disabled: !hasQueuedTasks
     },
     {
       type: 2,
       style: 2, // Secondary (Grey)
-      label: 'Prune Chats',
-      custom_id: 'prune_stale_chats'
+      label: 'Clean Duplicate Chats',
+      custom_id: 'prompt_clean_chats'
     },
     {
       type: 2,
       style: 2, // Secondary (Grey)
-      label: 'Clear History',
-      custom_id: 'clear_history'
-    },
-    {
-      type: 2,
-      style: 2, // Secondary (Grey)
-      label: 'Refresh',
-      custom_id: 'refresh_status'
+      label: 'Clear Done Tasks',
+      custom_id: 'prompt_clear_history'
     }
   ];
 
   const linkButtons = [
+    {
+      type: 2,
+      style: 2, // Secondary (Grey)
+      label: 'Refresh Deck',
+      custom_id: 'refresh_status'
+    },
+    {
+      type: 2,
+      style: 2, // Secondary (Grey)
+      label: 'Command Guide',
+      custom_id: 'cmd_guide_all'
+    },
     {
       type: 2,
       style: 5, // Link
@@ -182,6 +194,66 @@ export function buildControlComponents(accounts, hasQueuedTasks = false) {
 }
 
 /**
+ * Build Queue View action components.
+ */
+export function buildQueueComponents(accounts, hasQueuedTasks = false, hasCompletedTasks = false) {
+  const actionButtons = [
+    {
+      type: 2,
+      style: 1, // Primary
+      label: 'Schedule Task',
+      custom_id: 'open_schedule_modal'
+    },
+    {
+      type: 2,
+      style: 3, // Success
+      label: 'Run Next Task',
+      custom_id: 'force_run_next',
+      disabled: !hasQueuedTasks
+    },
+    {
+      type: 2,
+      style: 2, // Secondary
+      label: 'Clear Done Tasks',
+      custom_id: 'prompt_clear_history',
+      disabled: !hasCompletedTasks
+    },
+    {
+      type: 2,
+      style: 2, // Secondary
+      label: 'Control Deck',
+      custom_id: 'refresh_status'
+    },
+    {
+      type: 2,
+      style: 2, // Secondary
+      label: 'Refresh',
+      custom_id: 'view_queue'
+    }
+  ];
+
+  const linkButtons = [
+    {
+      type: 2,
+      style: 5, // Link
+      label: 'Web Dashboard',
+      url: BASE_DASHBOARD_URL
+    },
+    {
+      type: 2,
+      style: 5, // Link
+      label: 'API Health',
+      url: `${BASE_DASHBOARD_URL}/api/health`
+    }
+  ];
+
+  return [
+    { type: 1, components: actionButtons },
+    { type: 1, components: linkButtons }
+  ];
+}
+
+/**
  * Build Queue List Embed.
  */
 export function buildQueueEmbed(allTasksByAccount, accounts) {
@@ -199,7 +271,7 @@ export function buildQueueEmbed(allTasksByAccount, accounts) {
   let description = '';
 
   if (activeTasks.length === 0) {
-    description += '**Active Queue:** `(empty)` — No tasks waiting.\n\n';
+    description += '**Active Tasks:** `(empty)` — No tasks waiting in queue.\n\n';
   } else {
     description += '**Active Scheduled Tasks:**\n';
     activeTasks.forEach((t, idx) => {
@@ -216,16 +288,16 @@ export function buildQueueEmbed(allTasksByAccount, accounts) {
   }
 
   if (completedTasks.length > 0) {
-    description += `**Completed History:** \`${completedTasks.length}\` tasks archived. Tap **Clear History** to purge.`;
+    description += `**Completed History:** \`${completedTasks.length}\` finished tasks logged. Tap **Clear Done Tasks** to clean up.`;
   }
 
   return {
     author: {
-      name: 'Claude Pulse • Queue Manager',
+      name: 'Claude Pulse • Task Manager',
       url: BASE_DASHBOARD_URL,
       icon_url: CLAUDE_ICON_URL
     },
-    title: 'Overnight Task Autopilot Queue',
+    title: 'Autopilot Task Queue',
     description: description.trim(),
     color: activeTasks.length > 0 ? DISCORD_COLORS.TELEMETRY : 0x64748b,
     footer: {
@@ -234,6 +306,377 @@ export function buildQueueEmbed(allTasksByAccount, accounts) {
     },
     timestamp: new Date().toISOString()
   };
+}
+
+/**
+ * Dynamic Central Registry for all Claude Pulse commands and capabilities.
+ */
+export const COMMANDS_REGISTRY = {
+  status: {
+    id: 'status',
+    name: '/status',
+    syntax: '/status',
+    aliases: ['/panel'],
+    category: 'Monitoring & Telemetry',
+    summary: 'Edge Control Deck and live multi-account health telemetry',
+    description: 'Displays the central operations console with real-time health for all registered Claude accounts, active edge datacenter region, session credential status, and task queue counts.',
+    parameters: [
+      { name: 'None', type: 'Void', description: 'Displays full telemetry for all configured accounts.' }
+    ],
+    workflow: [
+      'Queries KV storage and edge cache for all registered account profiles.',
+      'Calculates active rolling limit windows and next scheduled cohort relay slots.',
+      'Renders the interactive Control Deck with account ping controls and task actions.',
+      'Runs an opportunistic self-healing sweep if any scheduled tasks are overdue.'
+    ],
+    edgeCases: [
+      'Expired Session Keys: Renders a warning state with 401 Unauthorized and provides an inline button to update credentials.',
+      'No Configured Accounts: Displays empty state guidance to add session keys via Cloudflare secrets.',
+      'Datacenter Failover: Displays Cloudflare colo airport code (e.g. BOM, HKG, SFO) for edge tracking.'
+    ]
+  },
+  ping: {
+    id: 'ping',
+    name: '/ping',
+    syntax: '/ping [account: all | 1 | 2 ...]',
+    category: 'Keep-Alive Engine',
+    summary: 'Dispatch keep-alive ping to activate 5-hour quota windows',
+    description: 'Launches a remote headless Chromium session via Browserless.io to send a single-token prompt ("ping. Reply with \'.\' only.") to Claude.ai. This starts the rolling 5-hour usage limit countdown while preserving virtually 100% of your usage allocation.',
+    parameters: [
+      { name: 'account', type: 'Optional (String/Number)', description: 'Target a specific account ID or "all" (default) to ping all accounts concurrently.' }
+    ],
+    workflow: [
+      'Selects target account session cookie from Cloudflare encrypted secrets or KV.',
+      'Spawns stealth browser session removing navigator.webdriver and injecting desktop Chrome headers.',
+      'Queries Claude internal organization API (/api/organizations) to locate active keep-alive thread.',
+      'Reuses existing ping conversation or creates a new one at /new.',
+      'Submits 1-token prompt and waits 4.5s for streaming generation to establish.'
+    ],
+    edgeCases: [
+      'Duplicate Chat Cleanup: Automatically identifies and deletes up to 5 older duplicate keep-alive chats per execution.',
+      'Context Exhaustion: Detects "conversation has grown too long" warnings and automatically migrates to a fresh thread at /new.',
+      'Expired Session: Detects login/auth redirects and dispatches high-priority alerts to Discord and Telegram.',
+      'Browserless Timeout: Recovers gracefully and alerts operator without leaving hanging browser containers.'
+    ]
+  },
+  schedule: {
+    id: 'schedule',
+    name: '/schedule',
+    syntax: '/schedule',
+    category: 'Task Autopilot',
+    summary: 'Open interactive modal to schedule an automated prompt',
+    description: 'Presents a Discord modal form to queue a custom prompt for execution at a specific time (e.g. 04:45 AM, +5h 2m) or on the next scheduled keep-alive ping.',
+    parameters: [
+      { name: 'None', type: 'Interactive Modal', description: 'Input Chat URL, target execution time, and custom prompt in modal form.' }
+    ],
+    workflow: [
+      'Presents modal dialog with fields for Chat URL, Target Time, and Prompt.',
+      'Validates Claude URL structure and verifies UUID v4 or project chat formatting.',
+      'Calculates normalized UTC execution timestamp with IST midnight rollover protection.',
+      'Registers millisecond-precision alarm in SQLite Durable Object (TaskScheduler).',
+      'Stores task record in Cloudflare KV storage.'
+    ],
+    edgeCases: [
+      'Anti-Spam Cooldown: Rejects duplicate tasks with identical prompt and URL submitted within 4 seconds.',
+      'Time Already Passed: Automatically schedules for tomorrow at the same clock time in IST.',
+      'Relative Offsets: Supports +30m, +5h, +2h30m, and chained cascade buffers.',
+      'Durable Object Sync: Bypasses KV replication lag by injecting the task directly into DO memory.'
+    ]
+  },
+  queue_list: {
+    id: 'queue_list',
+    name: '/queue list',
+    syntax: '/queue list',
+    category: 'Task Autopilot',
+    summary: 'Inspect active scheduled tasks and execution history logs',
+    description: 'Renders the Autopilot Task Queue containing all active scheduled prompts, dynamic countdown badges, prompt previews, and direct conversation links, alongside archived history counts.',
+    parameters: [
+      { name: 'None', type: 'Void', description: 'Fetches active queue and history for all configured accounts.' }
+    ],
+    workflow: [
+      'Queries KV tasks for each account and filters active (queued) vs finished (completed/failed).',
+      'Formats Discord dynamic relative timestamp badges (<t:epoch:R>).',
+      'Provides quick action buttons to schedule, run next, clear done, or return to Control Deck.'
+    ],
+    edgeCases: [
+      'Empty Queue: Clearly indicates no tasks are waiting while displaying archived history count.',
+      'Overdue Tasks: Automatically triggers an opportunistic background sweep if any task is past due.'
+    ]
+  },
+  queue_add: {
+    id: 'queue_add',
+    name: '/queue add',
+    syntax: '/queue add <account> <chat_url> [prompt] [time]',
+    category: 'Task Autopilot',
+    summary: 'Command-line task queueing without opening the modal dialog',
+    description: 'Allows power users to queue a task directly from the command bar with inline arguments, bypassing the modal interface.',
+    parameters: [
+      { name: 'account', type: 'Required (Number)', description: 'Target account ID (e.g. 1, 2).' },
+      { name: 'chat_url', type: 'Required (String)', description: 'Valid Claude conversation URL.' },
+      { name: 'prompt', type: 'Optional (String)', description: 'Prompt to submit (defaults to "continue").' },
+      { name: 'time', type: 'Optional (String)', description: 'Clock time (e.g. "04:45 AM") or relative offset (e.g. "+5h 2m").' }
+    ],
+    workflow: [
+      'Normalizes chat URL and validates target account configuration.',
+      'Computes target timestamp and registers edge alarm in SQLite Durable Object.',
+      'Returns a confirmation card with interactive controls (+1h Snooze, Edit Prompt, Run Now).'
+    ],
+    edgeCases: [
+      'Invalid Domain: Rejects non-claude.ai URLs with an informative error.',
+      'Invalid Time Format: Prompts with accepted formats without saving corrupt state.'
+    ]
+  },
+  queue_run: {
+    id: 'queue_run',
+    name: '/queue run',
+    syntax: '/queue run',
+    category: 'Task Autopilot',
+    summary: 'Execute due or overdue tasks immediately on edge worker',
+    description: 'Forces an immediate sweep across all configured accounts to execute any scheduled tasks whose target timestamp has arrived.',
+    parameters: [
+      { name: 'None', type: 'Void', description: 'Sweeps all pending tasks across all accounts.' }
+    ],
+    workflow: [
+      'Directly calls sweepDueTasks() on the Cloudflare edge worker.',
+      'Wakes the TaskScheduler Durable Object to claim execution lock.',
+      'Dispatches prompts through Browserless to Claude web.',
+      'Updates KV task records to completed or failed and dispatches notifications.'
+    ],
+    edgeCases: [
+      'Zero Due Tasks: Reports cleanly that no overdue tasks were found without triggering unnecessary browser launches.',
+      'Execution Lock Timeout: Any task locked in processing for > 6 minutes is auto-released to prevent deadlocks.'
+    ]
+  },
+  queue_clear: {
+    id: 'queue_clear',
+    name: '/queue clear',
+    syntax: '/queue clear',
+    category: 'Task Autopilot',
+    summary: 'Clear finished task history (active tasks are strictly preserved)',
+    description: 'Removes all completed and failed execution records from storage to keep the queue history clean and responsive. Active queued prompts are never deleted.',
+    parameters: [
+      { name: 'None', type: 'Void', description: 'Clears archived tasks across all accounts.' }
+    ],
+    workflow: [
+      'Filters each account task list, preserving tasks where status is "queued".',
+      'Deletes completed and failed task objects from KV storage.',
+      'Synchronizes alarm state with the TaskScheduler Durable Object.',
+      'Reports exact count of cleared records and active tasks remaining.'
+    ],
+    edgeCases: [
+      'Active Tasks Untouched: Guaranteed never to delete pending or running tasks.',
+      'Interactive Safety: In the Discord UI, clicking Clear Done Tasks displays a confirmation prompt before taking action.'
+    ]
+  },
+  digest: {
+    id: 'digest',
+    name: '/digest',
+    syntax: '/digest',
+    category: 'Executive Reports',
+    summary: 'Executive briefing of rolling quota windows and relay schedule',
+    description: 'Compiles a complete system briefing summarizing all accounts, current 5-hour rolling usage status, minutes remaining in active windows, and pending task counts.',
+    parameters: [
+      { name: 'None', type: 'Void', description: 'Generates system-wide report.' }
+    ],
+    workflow: [
+      'Inspects all accounts and resolves active session lengths.',
+      'Computes dual-cohort relay timings (Cohort A vs Cohort B).',
+      'Aggregates pending and completed task counts.',
+      'Renders high-visibility Discord summary card with quick action links.'
+    ],
+    edgeCases: [
+      'Dual-Cohort Parity: Correctly aligns with 8 daily execution slots and 5 Cloudflare cron triggers.'
+    ]
+  },
+  controls: {
+    id: 'controls',
+    name: 'Control Deck Buttons',
+    syntax: 'Interactive UI Buttons',
+    category: 'Interface & Safety',
+    summary: 'Interactive button controls, dropdown menus, and safety safeguards',
+    description: 'Complete guide for every interactive component available on the Edge Control Deck and Task Manager.',
+    parameters: [
+      { name: 'Select Accounts', type: 'Dropdown', description: 'Ping all accounts or any subset with multi-select checkboxes.' },
+      { name: 'Schedule Task', type: 'Button (Blue)', description: 'Opens the autopilot task scheduler modal.' },
+      { name: 'View Tasks', type: 'Button (Grey)', description: 'Switches directly to the Active Queue & History view.' },
+      { name: 'Run Next Task', type: 'Button (Green)', description: 'Immediately executes the next pending scheduled task.' },
+      { name: 'Clean Duplicate Chats', type: 'Button (Grey)', description: 'Deletes older duplicate keep-alive chats (requires confirmation).' },
+      { name: 'Clear Done Tasks', type: 'Button (Grey)', description: 'Removes completed/failed task logs (requires confirmation).' },
+      { name: 'Refresh Deck', type: 'Button (Grey)', description: 'Re-queries Cloudflare edge for live health and telemetry.' },
+      { name: 'Verify Session', type: 'Button (Grey)', description: 'Tests session credentials on Claude web and resumes autopilot.' },
+      { name: 'Update Session Key', type: 'Button (Grey)', description: 'Opens modal to paste a fresh session cookie into KV.' }
+    ],
+    workflow: [
+      'All mutating or long-running actions acknowledge Discord within 3 seconds using deferred updates.',
+      'Long-running headless operations execute in the background via ctx.waitUntil().',
+      'The original message is dynamically patched once background execution finishes.'
+    ],
+    edgeCases: [
+      'Confirmation Safeguards: Destructive actions (Clear Done Tasks, Clean Duplicate Chats) present interactive Confirm/Cancel dialogs before execution.',
+      'Action Retirement: Once a task completes, action buttons on the original card are retired to prevent duplicate runs.'
+    ]
+  }
+};
+
+/**
+ * Build Command Directory Overview Embed with spacious, clean UI.
+ */
+export function buildCommandOverviewEmbed() {
+  return {
+    author: {
+      name: 'Claude Pulse • Operations Manual',
+      url: BASE_DASHBOARD_URL,
+      icon_url: CLAUDE_ICON_URL
+    },
+    title: 'AUTOPILOT COMMAND DIRECTORY',
+    description: '-# Core documentation for Claude Pulse keep-alive autopilot, task queueing, and control decks.\n\nSelect any command from the menu below to view detailed specifications, options, execution workflows, and edge case safeguards.',
+    color: DISCORD_COLORS.TELEMETRY,
+    fields: [
+      {
+        name: 'KEEP-ALIVE & MONITORING',
+        value: '• `/status` — Live Edge Control Deck and account telemetry\n• `/ping` — Multi-account keep-alive to hold 5h limit windows\n• `/digest` — System briefing of rolling windows and queue',
+        inline: false
+      },
+      {
+        name: 'TASK AUTOPILOT & SCHEDULING',
+        value: '• `/schedule` — Modal dialog to queue a prompt at an exact time\n• `/queue list` — Inspect active queue countdowns and task history\n• `/queue add` — Queue a task directly with inline arguments\n• `/queue run` — Force-dispatch due or overdue tasks immediately\n• `/queue clear` — Clear finished task logs (active queue preserved)',
+        inline: false
+      },
+      {
+        name: 'INTERACTIVE CONTROLS & SAFETY',
+        value: '• **Account Selector:** Multi-select dropdown to ping one or multiple accounts\n• **Two-Step Confirmations:** Interactive safeguards on Clean Chats & Clear Tasks\n• **Session Recovery:** Inline Verify Session & Update Session Key controls',
+        inline: false
+      }
+    ],
+    footer: {
+      text: 'Claude Pulse • Cloudflare Global Edge • Zero Hardcoded Data',
+      icon_url: CLAUDE_ICON_URL
+    },
+    timestamp: new Date().toISOString()
+  };
+}
+
+/**
+ * Build Detailed Command Specification Embed for a chosen command.
+ */
+export function buildCommandDetailEmbed(cmdKey) {
+  const cmd = COMMANDS_REGISTRY[cmdKey] || COMMANDS_REGISTRY.status;
+
+  const paramLines = (cmd.parameters || []).map(p =>
+    `• **${p.name}** \`[${p.type}]\`\n  ${p.description}`
+  ).join('\n\n');
+
+  const workflowLines = (cmd.workflow || []).map((w, idx) =>
+    `\`${idx + 1}.\` ${w}`
+  ).join('\n');
+
+  const edgeCaseLines = (cmd.edgeCases || []).map(e =>
+    `• ${e}`
+  ).join('\n');
+
+  return {
+    author: {
+      name: `Claude Pulse • ${cmd.category}`,
+      url: BASE_DASHBOARD_URL,
+      icon_url: CLAUDE_ICON_URL
+    },
+    title: `${cmd.name.toUpperCase()} • SPECIFICATION`,
+    description: `-# Identifier: \`${cmd.id}\` • Category: ${cmd.category}\n\n> **Summary**\n> ${cmd.summary}\n\n${cmd.description}`,
+    color: DISCORD_COLORS.TELEMETRY,
+    fields: [
+      {
+        name: 'SYNTAX & USAGE',
+        value: `\`\`\`text\n${cmd.syntax}\n\`\`\`${cmd.aliases?.length ? `\n*Aliases:* \`${cmd.aliases.join('`, `')}\`` : ''}`,
+        inline: false
+      },
+      {
+        name: 'PARAMETERS & INPUTS',
+        value: paramLines || '• *No parameters required.*',
+        inline: false
+      },
+      {
+        name: 'EDGE EXECUTION WORKFLOW',
+        value: workflowLines || '• *Direct edge evaluation.*',
+        inline: false
+      },
+      {
+        name: 'EDGE CASES & SAFEGUARDS',
+        value: edgeCaseLines || '• *Standard error handling.*',
+        inline: false
+      }
+    ],
+    footer: {
+      text: `Claude Pulse • Specification • ${cmd.name}`,
+      icon_url: CLAUDE_ICON_URL
+    },
+    timestamp: new Date().toISOString()
+  };
+}
+
+/**
+ * Build interactive components for the Command Guide (String Select Menu + Navigation Buttons).
+ */
+export function buildCommandComponents(selectedCmdId = null) {
+  const options = [
+    {
+      label: 'All Commands Overview',
+      value: 'overview',
+      description: 'View full directory of all available commands and actions',
+      default: !selectedCmdId || selectedCmdId === 'overview'
+    },
+    ...Object.values(COMMANDS_REGISTRY).map(cmd => ({
+      label: cmd.name,
+      value: cmd.id,
+      description: cmd.summary.length > 50 ? (cmd.summary.substring(0, 47) + '...') : cmd.summary,
+      default: selectedCmdId === cmd.id
+    }))
+  ];
+
+  const selectRow = {
+    type: 1,
+    components: [
+      {
+        type: 3, // String Select Menu
+        custom_id: 'select_command_guide',
+        placeholder: 'Choose a command to view detailed guide...',
+        min_values: 1,
+        max_values: 1,
+        options: options.slice(0, 25)
+      }
+    ]
+  };
+
+  const navRow = {
+    type: 1,
+    components: [
+      {
+        type: 2,
+        style: 2,
+        label: 'All Commands',
+        custom_id: 'cmd_guide_all'
+      },
+      {
+        type: 2,
+        style: 2,
+        label: 'Control Deck',
+        custom_id: 'refresh_status'
+      },
+      {
+        type: 2,
+        style: 2,
+        label: 'View Tasks',
+        custom_id: 'view_queue'
+      },
+      {
+        type: 2,
+        style: 5,
+        label: 'Web Dashboard',
+        url: BASE_DASHBOARD_URL
+      }
+    ]
+  };
+
+  return [selectRow, navRow];
 }
 
 /**
@@ -1137,13 +1580,71 @@ export async function handleDiscordInteractions(request, env, ctx, helpers) {
         }
       }), { headers: { 'Content-Type': 'application/json' } });
     }
+
+    // /commands, /help, /command, /manual
+    if (cmdName === 'commands' || cmdName === 'help' || cmdName === 'command' || cmdName === 'manual') {
+      const targetCmd = interaction.data?.options?.find(o => o.name === 'command' || o.name === 'name')?.value;
+      const embed = targetCmd && COMMANDS_REGISTRY[targetCmd]
+        ? buildCommandDetailEmbed(targetCmd)
+        : buildCommandOverviewEmbed();
+      const components = buildCommandComponents(targetCmd && COMMANDS_REGISTRY[targetCmd] ? targetCmd : null);
+
+      return new Response(JSON.stringify({
+        type: 4, // CHANNEL_MESSAGE_WITH_SOURCE
+        data: {
+          embeds: [embed],
+          components: components
+        }
+      }), { headers: { 'Content-Type': 'application/json' } });
+    }
   }
 
-  // 3. Handle Message Components (Button clicks - type 3)
+  // Handle Application Command Autocomplete (type 4)
+  if (interaction.type === 4) {
+    const focusedOption = interaction.data?.options?.find(o => o.focused);
+    const focusedValue = (focusedOption?.value || '').toLowerCase().trim();
+    const suggestions = Object.values(COMMANDS_REGISTRY)
+      .filter(cmd => !focusedValue || cmd.name.toLowerCase().includes(focusedValue) || cmd.id.toLowerCase().includes(focusedValue) || cmd.summary.toLowerCase().includes(focusedValue))
+      .slice(0, 25)
+      .map(cmd => ({
+        name: `${cmd.name} - ${cmd.summary.length > 50 ? (cmd.summary.substring(0, 47) + '...') : cmd.summary}`,
+        value: cmd.id
+      }));
+
+    return new Response(JSON.stringify({
+      type: 8, // APPLICATION_COMMAND_AUTOCOMPLETE_RESULT
+      data: { choices: suggestions }
+    }), { headers: { 'Content-Type': 'application/json' } });
+  }
+
+  // 3. Handle Message Components (Button clicks & Select menus - type 3)
   if (interaction.type === 3) {
     const customId = interaction.data?.custom_id || '';
     const appId = env.DISCORD_APP_ID || interaction.application_id;
     const token = interaction.token;
+
+    if (customId === 'select_command_guide') {
+      const selectedValue = interaction.data?.values?.[0] || 'overview';
+      const embed = (selectedValue === 'overview' || !COMMANDS_REGISTRY[selectedValue])
+        ? buildCommandOverviewEmbed()
+        : buildCommandDetailEmbed(selectedValue);
+      const components = buildCommandComponents(selectedValue === 'overview' ? null : selectedValue);
+
+      return new Response(JSON.stringify({
+        type: 7, // UPDATE_MESSAGE
+        data: { embeds: [embed], components: components }
+      }), { headers: { 'Content-Type': 'application/json' } });
+    }
+
+    if (customId === 'cmd_guide_all') {
+      const embed = buildCommandOverviewEmbed();
+      const components = buildCommandComponents(null);
+
+      return new Response(JSON.stringify({
+        type: 7, // UPDATE_MESSAGE
+        data: { embeds: [embed], components: components }
+      }), { headers: { 'Content-Type': 'application/json' } });
+    }
 
     if (customId === 'refresh_status') {
       const qMap = await getQueueMap();
@@ -1164,10 +1665,65 @@ export async function handleDiscordInteractions(request, env, ctx, helpers) {
       }), { headers: { 'Content-Type': 'application/json' } });
     }
 
-    if (customId === 'clear_history') {
+    if (customId === 'view_queue') {
+      const qMap = await getQueueMap();
+      let activeCount = 0;
+      let completedCount = 0;
+      for (const list of Object.values(qMap)) {
+        for (const t of list) {
+          if (t.status === 'queued') activeCount++;
+          else completedCount++;
+        }
+      }
+      const embed = buildQueueEmbed(qMap, accounts);
+      const components = buildQueueComponents(accounts, activeCount > 0, completedCount > 0);
+
+      return new Response(JSON.stringify({
+        type: 7, // UPDATE_MESSAGE
+        data: { embeds: [embed], components: components }
+      }), { headers: { 'Content-Type': 'application/json' } });
+    }
+
+    if (customId === 'prompt_clear_history' || customId === 'clear_history') {
+      const qMap = await getQueueMap();
+      let completedCount = 0;
+      for (const list of Object.values(qMap)) {
+        for (const t of list) {
+          if (t.status !== 'queued') completedCount++;
+        }
+      }
+
+      const confirmEmbed = {
+        author: { name: 'Claude Pulse • Task Manager', url: BASE_DASHBOARD_URL, icon_url: CLAUDE_ICON_URL },
+        title: '[CONFIRMATION] Clear Done Tasks',
+        description: `Are you sure you want to remove all completed and failed task logs?\n\n• Found \`${completedCount}\` finished task record(s) to clear.\n• Active queued tasks will remain safe and will not be touched.`,
+        color: DISCORD_COLORS.WARNING,
+        footer: { text: 'Claude Pulse • Cloudflare Edge Queue', icon_url: CLAUDE_ICON_URL },
+        timestamp: new Date().toISOString()
+      };
+
+      const confirmComponents = [
+        {
+          type: 1,
+          components: [
+            { type: 2, style: 4, label: 'Confirm Clear', custom_id: 'confirm_clear_history' },
+            { type: 2, style: 2, label: 'Cancel', custom_id: 'view_queue' }
+          ]
+        }
+      ];
+
+      return new Response(JSON.stringify({
+        type: 7, // UPDATE_MESSAGE
+        data: { embeds: [confirmEmbed], components: confirmComponents }
+      }), { headers: { 'Content-Type': 'application/json' } });
+    }
+
+    if (customId === 'confirm_clear_history') {
+      let clearedCount = 0;
       for (const a of accounts) {
         const tasks = await helpers.getAccountTasks(env, a.id);
         const activeOnly = tasks.filter(t => t.status === 'queued');
+        clearedCount += (tasks.length - activeOnly.length);
         await helpers.saveAccountTasks(env, a.id, activeOnly);
       }
       if (helpers.notifyTaskScheduler) await helpers.notifyTaskScheduler(env);
@@ -1177,12 +1733,31 @@ export async function handleDiscordInteractions(request, env, ctx, helpers) {
       for (const list of Object.values(qMap)) {
         for (const t of list) if (t.status === 'queued') activeCount++;
       }
-      const embed = buildQueueEmbed(qMap, accounts);
-      const components = buildControlComponents(accounts, activeCount > 0);
+
+      const clearedEmbed = {
+        author: { name: 'Claude Pulse • Task Manager', url: BASE_DASHBOARD_URL, icon_url: CLAUDE_ICON_URL },
+        title: '[CLEANUP FINISHED] Done Tasks Cleared',
+        description: `Cleared \`${clearedCount}\` finished task log(s) from KV.\n\n• Active queued tasks: \`${activeCount}\` waiting.`,
+        color: DISCORD_COLORS.SUCCESS,
+        footer: { text: 'Claude Pulse • Cloudflare Edge Queue', icon_url: CLAUDE_ICON_URL },
+        timestamp: new Date().toISOString()
+      };
 
       return new Response(JSON.stringify({
-        type: 7,
-        data: { embeds: [embed], components: components }
+        type: 7, // UPDATE_MESSAGE
+        data: {
+          embeds: [clearedEmbed],
+          components: [
+            {
+              type: 1,
+              components: [
+                { type: 2, style: 1, label: 'View Tasks', custom_id: 'view_queue' },
+                { type: 2, style: 2, label: 'Schedule Task', custom_id: 'open_schedule_modal' },
+                { type: 2, style: 2, label: 'Control Deck', custom_id: 'refresh_status' }
+              ]
+            }
+          ]
+        }
       }), { headers: { 'Content-Type': 'application/json' } });
     }
 
@@ -1367,12 +1942,15 @@ export async function handleDiscordInteractions(request, env, ctx, helpers) {
                 type: 1,
                 components: isAlive
                   ? [
-                    { type: 2, style: 5, label: 'Web Dashboard ↗', url: BASE_DASHBOARD_URL },
-                    { type: 2, style: 2, label: 'Refresh Control Deck', custom_id: 'refresh_status' }
+                    { type: 2, style: 2, label: 'Verify Session', custom_id: `verify_session_${accId}` },
+                    { type: 2, style: 2, label: 'Update Session Key', custom_id: `open_session_modal_${accId}` },
+                    { type: 2, style: 2, label: 'Control Deck', custom_id: 'refresh_status' },
+                    { type: 2, style: 5, label: 'Web Dashboard', url: BASE_DASHBOARD_URL }
                   ]
                   : [
                     { type: 2, style: 1, label: 'Retry Verification', custom_id: `verify_session_${accId}` },
-                    { type: 2, style: 5, label: 'Web Dashboard ↗', url: BASE_DASHBOARD_URL }
+                    { type: 2, style: 2, label: 'Update Session Key', custom_id: `open_session_modal_${accId}` },
+                    { type: 2, style: 5, label: 'Web Dashboard', url: BASE_DASHBOARD_URL }
                   ]
               }
             ]
@@ -1821,8 +2399,34 @@ export async function handleDiscordInteractions(request, env, ctx, helpers) {
       }), { headers: { 'Content-Type': 'application/json' } });
     }
 
-    // Prune stale keep-alive chats
-    if (customId === 'prune_stale_chats') {
+    // Clean duplicate keep-alive chats (2-step confirmation)
+    if (customId === 'prompt_clean_chats' || customId === 'prune_stale_chats') {
+      const confirmEmbed = {
+        author: { name: 'Claude Pulse • Sidebar Cleaner', url: BASE_DASHBOARD_URL, icon_url: CLAUDE_ICON_URL },
+        title: '[CONFIRMATION] Clean Duplicate Chats',
+        description: 'Are you sure you want to clean duplicate keep-alive chats in Claude?\n\n• The edge worker will open an authenticated session on Claude web.\n• It will locate and remove older duplicate keep-alive chats across your accounts.\n• Chats with your custom tasks or prompts will not be removed.',
+        color: DISCORD_COLORS.WARNING,
+        footer: { text: 'Claude Pulse • Cloudflare Edge', icon_url: CLAUDE_ICON_URL },
+        timestamp: new Date().toISOString()
+      };
+
+      const confirmComponents = [
+        {
+          type: 1,
+          components: [
+            { type: 2, style: 4, label: 'Confirm Clean', custom_id: 'confirm_clean_chats' },
+            { type: 2, style: 2, label: 'Cancel', custom_id: 'refresh_status' }
+          ]
+        }
+      ];
+
+      return new Response(JSON.stringify({
+        type: 7, // UPDATE_MESSAGE
+        data: { embeds: [confirmEmbed], components: confirmComponents }
+      }), { headers: { 'Content-Type': 'application/json' } });
+    }
+
+    if (customId === 'confirm_clean_chats') {
       const appId = env.DISCORD_APP_ID || interaction.application_id;
       const token = interaction.token;
 
@@ -1841,15 +2445,24 @@ export async function handleDiscordInteractions(request, env, ctx, helpers) {
           const patchPayload = {
             embeds: [
               {
-                author: { name: 'Claude Pulse • Sidebar Pruner', url: BASE_DASHBOARD_URL, icon_url: CLAUDE_ICON_URL },
-                title: '[PRUNE COMPLETED] Stale Keep-Alive Chats Cleared',
+                author: { name: 'Claude Pulse • Sidebar Cleaner', url: BASE_DASHBOARD_URL, icon_url: CLAUDE_ICON_URL },
+                title: '[CLEANUP FINISHED] Duplicate Chats Cleaned',
                 description: `Inspected conversations across accounts.\n\n• Cleaned duplicate keep-alive chats: \`${prunedCount}\`\n• Sidebar organized.`,
                 color: DISCORD_COLORS.SUCCESS,
                 footer: { text: 'Claude Pulse • Cloudflare Global', icon_url: CLAUDE_ICON_URL },
                 timestamp: new Date().toISOString()
               }
             ],
-            components: buildControlComponents(accounts, false)
+            components: [
+              {
+                type: 1,
+                components: [
+                  { type: 2, style: 2, label: 'Control Deck', custom_id: 'refresh_status' },
+                  { type: 2, style: 2, label: 'View Tasks', custom_id: 'view_queue' },
+                  { type: 2, style: 5, label: 'Web Dashboard', url: BASE_DASHBOARD_URL }
+                ]
+              }
+            ]
           };
 
           await fetch(`https://discord.com/api/v10/webhooks/${appId}/${token}/messages/@original`, {
@@ -2099,5 +2712,213 @@ export async function handleDiscordInteractions(request, env, ctx, helpers) {
   }
 
   return new Response('Unhandled interaction', { status: 400 });
+}
+
+/**
+ * Discord Application Slash Command Definitions.
+ * Aligned with COMMANDS_REGISTRY and handleDiscordInteractions dispatch rules.
+ */
+export function getDiscordCommandDefinitions() {
+  return [
+    {
+      name: 'commands',
+      description: 'Interactive command directory and operations guide',
+      options: [
+        {
+          type: 3, // STRING
+          name: 'command',
+          description: 'Specific command to view detailed guide for',
+          required: false,
+          autocomplete: true
+        }
+      ]
+    },
+    {
+      name: 'help',
+      description: 'Interactive command directory and operations guide',
+      options: [
+        {
+          type: 3, // STRING
+          name: 'command',
+          description: 'Specific command to view detailed guide for',
+          required: false,
+          autocomplete: true
+        }
+      ]
+    },
+    {
+      name: 'command',
+      description: 'Interactive command directory and operations guide',
+      options: [
+        {
+          type: 3, // STRING
+          name: 'command',
+          description: 'Specific command to view detailed guide for',
+          required: false,
+          autocomplete: true
+        }
+      ]
+    },
+    {
+      name: 'status',
+      description: 'Display real-time telemetry console and account status'
+    },
+    {
+      name: 'ping',
+      description: 'Dispatch keep-alive ping to maintain Claude usage window',
+      options: [
+        {
+          type: 3, // STRING
+          name: 'account',
+          description: 'Target account (all, 1, 2, ...)',
+          required: false
+        }
+      ]
+    },
+    {
+      name: 'queue',
+      description: 'Manage Overnight Task Autopilot queues and pending tasks',
+      options: [
+        {
+          type: 1, // SUB_COMMAND
+          name: 'list',
+          description: 'Inspect active scheduled tasks and execution history'
+        },
+        {
+          type: 1, // SUB_COMMAND
+          name: 'run',
+          description: 'Immediately trigger edge execution sweep for next task'
+        },
+        {
+          type: 1, // SUB_COMMAND
+          name: 'clear',
+          description: 'Clear completed and failed task history (active queue safe)'
+        },
+        {
+          type: 1, // SUB_COMMAND
+          name: 'add',
+          description: 'Schedule a new autonomous prompt execution',
+          options: [
+            {
+              type: 3, // STRING
+              name: 'url',
+              description: 'Claude Chat URL or UUID',
+              required: true
+            },
+            {
+              type: 4, // INTEGER
+              name: 'account',
+              description: 'Target account ID (e.g. 1, 2)',
+              required: false
+            },
+            {
+              type: 3, // STRING
+              name: 'time',
+              description: 'Execution time (e.g. 12:34 PM, +5h, now)',
+              required: false
+            },
+            {
+              type: 3, // STRING
+              name: 'prompt',
+              description: 'Custom prompt text to send',
+              required: false
+            }
+          ]
+        }
+      ]
+    },
+    {
+      name: 'schedule',
+      description: 'Open interactive modal to schedule an automated prompt'
+    },
+    {
+      name: 'digest',
+      description: 'Generate executive 24-hour activity and quota summary'
+    }
+  ];
+}
+
+/**
+ * Registers application slash commands with Discord REST API.
+ * Registers to Guild endpoint (for instant reflection) and Global endpoint (for full coverage).
+ */
+export async function registerDiscordSlashCommands(env) {
+  if (!env.DISCORD_BOT_TOKEN) {
+    return { success: false, error: 'DISCORD_BOT_TOKEN is not configured.' };
+  }
+
+  let appId = env.DISCORD_APP_ID;
+  if (!appId) {
+    try {
+      const meRes = await fetch('https://discord.com/api/v10/users/@me', {
+        headers: { 'Authorization': `Bot ${env.DISCORD_BOT_TOKEN}` }
+      });
+      if (meRes.ok) {
+        const me = await meRes.json();
+        appId = me.id;
+      }
+    } catch (e) {
+      console.warn('[Discord Registration] Failed to fetch @me:', e.message);
+    }
+  }
+
+  if (!appId) {
+    return { success: false, error: 'Could not resolve Discord Application ID.' };
+  }
+
+  const commands = getDiscordCommandDefinitions();
+  const results = {
+    appId,
+    commandsCount: commands.length,
+    registeredCommands: commands.map(c => c.name)
+  };
+
+  // 1. Guild commands registration (Instant propagation for the server)
+  if (env.DISCORD_GUILD_ID) {
+    try {
+      const guildRes = await fetch(`https://discord.com/api/v10/applications/${appId}/guilds/${env.DISCORD_GUILD_ID}/commands`, {
+        method: 'PUT',
+        headers: {
+          'Authorization': `Bot ${env.DISCORD_BOT_TOKEN}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(commands)
+      });
+      const guildData = await guildRes.json();
+      results.guild = {
+        guildId: env.DISCORD_GUILD_ID,
+        status: guildRes.status,
+        ok: guildRes.ok,
+        count: Array.isArray(guildData) ? guildData.length : null,
+        data: guildData
+      };
+    } catch (e) {
+      results.guild = { error: e.message };
+    }
+  }
+
+  // 2. Global commands registration (Propagates across all guilds within 1 hour)
+  try {
+    const globalRes = await fetch(`https://discord.com/api/v10/applications/${appId}/commands`, {
+      method: 'PUT',
+      headers: {
+        'Authorization': `Bot ${env.DISCORD_BOT_TOKEN}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify(commands)
+    });
+    const globalData = await globalRes.json();
+    results.global = {
+      status: globalRes.status,
+      ok: globalRes.ok,
+      count: Array.isArray(globalData) ? globalData.length : null,
+      data: globalData
+    };
+  } catch (e) {
+    results.global = { error: e.message };
+  }
+
+  results.success = (results.guild?.ok ?? true) && (results.global?.ok ?? true);
+  return results;
 }
 
