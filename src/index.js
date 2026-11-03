@@ -1,5 +1,5 @@
 import { renderDashboardHTML } from './dashboard.js';
-import { handleDiscordInteractions, buildContextualAlert, buildDigestEmbed } from './discord.js';
+import { handleDiscordInteractions, buildContextualAlert, buildDigestEmbed, registerDiscordSlashCommands } from './discord.js';
 
 export function getAccountCredentials(env, accountNum) {
   const num = parseInt(accountNum, 10);
@@ -1330,6 +1330,26 @@ export default {
       const testResult = await sendDiscordTestShowcase(env);
       return new Response(JSON.stringify(testResult, null, 2), {
         status: testResult.success ? 200 : 500,
+        headers: corsHeaders
+      });
+    }
+
+    if (pathname === '/api/discord/register-commands' || pathname === '/api/discord/register') {
+      const corsHeaders = {
+        'Content-Type': 'application/json',
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type',
+        'Cache-Control': 'no-cache'
+      };
+
+      if (request.method === 'OPTIONS') {
+        return new Response(null, { headers: corsHeaders });
+      }
+
+      const regResult = await registerDiscordSlashCommands(env);
+      return new Response(JSON.stringify(regResult, null, 2), {
+        status: regResult.success ? 200 : 500,
         headers: corsHeaders
       });
     }
