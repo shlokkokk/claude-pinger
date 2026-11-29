@@ -1295,7 +1295,8 @@ export default {
       });
     }
 
-    if (pathname === '/api/discord/interactions') {
+    const isDiscordRequest = request.headers.has('x-signature-ed25519') || request.headers.has('X-Signature-Ed25519');
+    if (pathname === '/api/discord/interactions' || pathname === '/interactions' || pathname === '/api/interactions' || (isDiscordRequest && request.method === 'POST')) {
       if (request.method === 'POST') {
         return handleDiscordInteractions(request, env, ctx, {
           getAllAccounts,
@@ -1695,7 +1696,7 @@ export default {
       return new Response(JSON.stringify({ message: `Dispatched task for ${acc.name}`, result: res }), { status: 200, headers: corsHeaders });
     }
 
-    if (pathname.startsWith('/api/ping') || pathname === '/ping' || (pathname === '/' && request.method === 'POST')) {
+    if (pathname.startsWith('/api/ping') || pathname === '/ping' || (pathname === '/' && request.method === 'POST' && !isDiscordRequest)) {
       let results;
       if (accountParam) {
         const accNum = parseInt(accountParam, 10);
@@ -1979,7 +1980,7 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
                       if (Array.isArray(conversations) && conversations.length > 0) {
                         const pingChats = conversations.filter(c => {
                           const name = (c.name || '').toLowerCase().trim();
-                          return /\\b(ping|pinger|keepalive|greeting)\\b/i.test(name) || name === 'untitled';
+                          return /^(claude\s*pulse|ping(\s*test)?|keep-?alive)$/i.test(name) || /\\b(claude-pulse-keepalive)\\b/i.test(name);
                         });
 
                         if (pingChats.length > 0) {
@@ -2011,7 +2012,7 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
                 const sidebarLinks = Array.from(document.querySelectorAll('a[href*="/chat/"]'));
                 const pingLink = sidebarLinks.find(el => {
                   const text = (el.innerText || '').toLowerCase().trim();
-                  return /\\b(ping|pinger|keepalive)\\b/i.test(text);
+                  return /^(claude\s*pulse|ping(\s*test)?|keep-?alive)$/i.test(text) || /\\b(claude-pulse-keepalive)\\b/i.test(text);
                 });
                 if (pingLink && pingLink.href) {
                   discoveredUrl = pingLink.href;
@@ -2095,7 +2096,8 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
             const bodyText = document.body ? document.body.innerText.toLowerCase() : '';
             return bodyText.includes('conversation has grown too long') || 
                    bodyText.includes('conversation is too long') ||
-                   bodyText.includes('message limit reached for this chat');
+                   bodyText.includes('message limit reached for this chat') ||
+                   bodyText.includes('out of free messages');
           });
 
           if (isExhausted) {
@@ -2126,21 +2128,70 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
             await p.click(inputSelector);
             await p.focus(inputSelector);
             
-            await p.keyboard.type(promptToSend);
-            await new Promise(r => setTimeout(r, 400));
-            
-            await p.keyboard.press('Enter');
-            
-            try {
-              const sendBtn = await p.$('button[aria-label*="Send"], button[aria-label*="send"], button[type="submit"], button[data-testid="send-button"]');
-              if (sendBtn) {
-                await sendBtn.click();
+            // 1. Insert text via DOM and trigger React/ProseMirror events
+            await p.evaluate((selector, text) => {
+              const el = document.querySelector(selector);
+              if (el) {
+                el.focus();
+                document.execCommand('selectAll', false, null);
+                document.execCommand('insertText', false, text);
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
               }
+            }, inputSelector, promptToSend);
+            await new Promise(r => setTimeout(r, 400));
+
+            // Fallback keyboard type if DOM insertion didn't populate
+            const currentVal = await p.evaluate((selector) => {
+              const el = document.querySelector(selector);
+              return el ? (el.innerText || el.textContent || '').trim() : '';
+            }, inputSelector);
+            if (!currentVal) {
+              await p.keyboard.type(promptToSend);
+              await new Promise(r => setTimeout(r, 400));
+            }
+
+            // 2. Click send button or press Enter
+            let clickedSend = false;
+            try {
+              clickedSend = await p.evaluate(() => {
+                const sendBtn = document.querySelector('button[aria-label*="Send"], button[aria-label*="send"], button[type="submit"], button[data-testid="send-button"], fieldset button[type="submit"], fieldset button:not([disabled])');
+                if (sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true') {
+                  sendBtn.click();
+                  return true;
+                }
+                return false;
+              });
             } catch (btnErr) {}
 
-            actionExecuted = true;
-            // Hold session for 4.5 seconds so Anthropic receives payload and starts generation
+            if (!clickedSend) {
+              await p.keyboard.press('Enter');
+            }
+
+            // 3. Hold session for 4.5 seconds so Anthropic receives payload and starts generation
             await new Promise(r => setTimeout(r, 4500));
+
+            // 4. Verify message dispatch status
+            const statusCheck = await p.evaluate((selector) => {
+              const body = document.body ? document.body.innerText.toLowerCase() : '';
+              const isRateLimited = body.includes('out of free messages') || 
+                                    body.includes("you've reached your usage limit") || 
+                                    body.includes('message limit reached') ||
+                                    body.includes('usage limit until');
+              const hasStop = !!document.querySelector('button[aria-label*="Stop"], [data-testid="stop-button"]');
+              const hasStreaming = !!document.querySelector('.font-claude-message, [data-is-streaming="true"]');
+              const el = document.querySelector(selector);
+              const isEmpty = el ? ((el.innerText || el.textContent || '').trim() === '') : false;
+
+              return { isRateLimited, sent: hasStop || hasStreaming || isEmpty };
+            }, inputSelector);
+
+            if (statusCheck.isRateLimited) {
+              stepError = 'Claude rate limit / message limit reached on this account.';
+              actionExecuted = false;
+            } else {
+              actionExecuted = true;
+            }
           } catch (typeErr) {
             stepError = 'Failed typing or submitting message: ' + typeErr.message;
           }
