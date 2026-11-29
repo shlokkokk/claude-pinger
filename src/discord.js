@@ -1271,53 +1271,71 @@ export async function handleDiscordInteractions(request, env, ctx, helpers) {
     // /ping [account]
     if (cmdName === 'ping') {
       const accChoice = interaction.data?.options?.find(o => o.name === 'account')?.value || 'all';
-      const appId = env.DISCORD_APP_ID || interaction.application_id;
+      const appId = env.DISCORD_APP_ID || interaction.application_id || '1565098603393851432';
       const token = interaction.token;
 
       if (ctx?.waitUntil) {
         ctx.waitUntil((async () => {
-          let pingResults;
-          if (accChoice === 'all') {
-            pingResults = await helpers.pingAllClaudeAccounts(env);
-          } else {
-            const accId = parseInt(accChoice, 10);
-            pingResults = await helpers.pingSpecificAccount(env, accId);
+          try {
+            let pingResults;
+            if (accChoice === 'all') {
+              pingResults = await helpers.pingAllClaudeAccounts(env);
+            } else {
+              const accId = parseInt(accChoice, 10);
+              pingResults = await helpers.pingSpecificAccount(env, accId);
+            }
+
+            const qMap = await getQueueMap();
+            let activeCount = 0;
+            for (const list of Object.values(qMap)) {
+              for (const t of list) if (t.status === 'queued') activeCount++;
+            }
+
+            let desc = '';
+            let hasFailure = false;
+            for (const r of (pingResults || [])) {
+              const ok = r.result?.success;
+              if (!ok) hasFailure = true;
+              desc += `• **${r.account}**: \`${ok ? '200 OK • Delivered' : 'Failed'}\`\n`;
+              if (r.result?.error) desc += `  › Error: \`${r.result.error}\`\n`;
+            }
+
+            const patchPayload = {
+              embeds: [
+                {
+                  author: { name: 'Claude Pulse • Ping Execution', url: BASE_DASHBOARD_URL, icon_url: CLAUDE_ICON_URL },
+                  title: hasFailure ? '[PING NOTICE] One or more pings failed' : '[PING SUCCESS] Keep-Alive Dispatched',
+                  description: desc.trim() || 'Keep-alive execution finished.',
+                  color: hasFailure ? DISCORD_COLORS.WARNING : DISCORD_COLORS.SUCCESS,
+                  footer: { text: 'Claude Pulse • Cloudflare Edge', icon_url: CLAUDE_ICON_URL },
+                  timestamp: new Date().toISOString()
+                }
+              ],
+              components: buildControlComponents(accounts, activeCount > 0)
+            };
+
+            await fetch(`https://discord.com/api/v10/webhooks/${appId}/${token}/messages/@original`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(patchPayload)
+            }).catch(e => console.warn('[Discord] Patch ping error:', e.message));
+          } catch (err) {
+            console.error('[Discord] Patch ping exception:', err);
+            await fetch(`https://discord.com/api/v10/webhooks/${appId}/${token}/messages/@original`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                embeds: [{
+                  author: { name: 'Claude Pulse • Ping Execution', url: BASE_DASHBOARD_URL, icon_url: CLAUDE_ICON_URL },
+                  title: '[PING ERROR] Execution Failed',
+                  description: `Edge exception during keep-alive ping:\n\`\`\`\n${err.message || 'Unknown error'}\n\`\`\``,
+                  color: DISCORD_COLORS.ERROR,
+                  timestamp: new Date().toISOString()
+                }],
+                components: buildControlComponents(accounts, false)
+              })
+            }).catch(() => {});
           }
-
-          const qMap = await getQueueMap();
-          let activeCount = 0;
-          for (const list of Object.values(qMap)) {
-            for (const t of list) if (t.status === 'queued') activeCount++;
-          }
-
-          let desc = '';
-          let hasFailure = false;
-          for (const r of pingResults) {
-            const ok = r.result?.success;
-            if (!ok) hasFailure = true;
-            desc += `• **${r.account}**: \`${ok ? '200 OK • Delivered' : 'Failed'}\`\n`;
-            if (r.result?.error) desc += `  › Error: \`${r.result.error}\`\n`;
-          }
-
-          const patchPayload = {
-            embeds: [
-              {
-                author: { name: 'Claude Pulse • Ping Execution', url: BASE_DASHBOARD_URL, icon_url: CLAUDE_ICON_URL },
-                title: hasFailure ? '[PING NOTICE] One or more pings failed' : '[PING SUCCESS] Keep-Alive Dispatched',
-                description: desc.trim(),
-                color: hasFailure ? DISCORD_COLORS.WARNING : DISCORD_COLORS.SUCCESS,
-                footer: { text: 'Claude Pulse • Cloudflare Edge', icon_url: CLAUDE_ICON_URL },
-                timestamp: new Date().toISOString()
-              }
-            ],
-            components: buildControlComponents(accounts, activeCount > 0)
-          };
-
-          await fetch(`https://discord.com/api/v10/webhooks/${appId}/${token}/messages/@original`, {
-            method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(patchPayload)
-          }).catch(e => console.warn('[Discord] Patch ping error:', e.message));
         })());
       }
 
@@ -1765,57 +1783,75 @@ export async function handleDiscordInteractions(request, env, ctx, helpers) {
       const selectedValues = interaction.data?.values || [];
       if (ctx?.waitUntil) {
         ctx.waitUntil((async () => {
-          let results = [];
-          if (selectedValues.includes('all')) {
-            results = await helpers.pingAllClaudeAccounts(env);
-          } else {
-            for (const val of selectedValues) {
-              const accId = parseInt(val, 10);
-              if (!isNaN(accId)) {
-                const res = await helpers.pingSpecificAccount(env, accId);
-                results.push(...res);
+          try {
+            let results = [];
+            if (selectedValues.includes('all')) {
+              results = await helpers.pingAllClaudeAccounts(env);
+            } else {
+              for (const val of selectedValues) {
+                const accId = parseInt(val, 10);
+                if (!isNaN(accId)) {
+                  const res = await helpers.pingSpecificAccount(env, accId);
+                  results.push(...res);
+                }
               }
             }
+
+            const qMap = await getQueueMap();
+            let activeCount = 0;
+            for (const list of Object.values(qMap)) {
+              for (const t of list) if (t.status === 'queued') activeCount++;
+            }
+
+            let desc = '';
+            let hasFailure = false;
+            for (const r of (results || [])) {
+              const ok = r.result?.success;
+              if (!ok) hasFailure = true;
+              desc += `• **${r.account}**: \`${ok ? '200 OK • Delivered' : 'Failed'}\`\n`;
+              if (r.result?.error) desc += `  › Error: \`${r.result.error}\`\n`;
+            }
+
+            const patchPayload = {
+              embeds: [
+                {
+                  author: { name: 'Claude Pulse • Selected Ping Execution', url: BASE_DASHBOARD_URL, icon_url: CLAUDE_ICON_URL },
+                  title: hasFailure ? '[PING NOTICE] One or more selected pings failed' : '[PING SUCCESS] Keep-Alive Dispatched',
+                  description: desc.trim() || 'No accounts were pinged.',
+                  color: hasFailure ? DISCORD_COLORS.WARNING : DISCORD_COLORS.SUCCESS,
+                  footer: { text: `Target Accounts: ${selectedValues.join(', ')}`, icon_url: CLAUDE_ICON_URL },
+                  timestamp: new Date().toISOString()
+                }
+              ],
+              components: buildControlComponents(accounts, activeCount > 0)
+            };
+
+            await fetch(`https://discord.com/api/v10/webhooks/${appId}/${token}/messages/@original`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(patchPayload)
+            }).catch(e => console.warn('[Discord] Patch selected ping error:', e.message));
+          } catch (err) {
+            console.error('[Discord] Patch selected ping exception:', err);
+            await fetch(`https://discord.com/api/v10/webhooks/${appId}/${token}/messages/@original`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                embeds: [{
+                  author: { name: 'Claude Pulse • Selected Ping Execution', url: BASE_DASHBOARD_URL, icon_url: CLAUDE_ICON_URL },
+                  title: '[PING ERROR] Execution Failed',
+                  description: `Edge exception during selected ping:\n\`\`\`\n${err.message || 'Unknown error'}\n\`\`\``,
+                  color: DISCORD_COLORS.ERROR,
+                  timestamp: new Date().toISOString()
+                }],
+                components: buildControlComponents(accounts, false)
+              })
+            }).catch(() => {});
           }
-
-          const qMap = await getQueueMap();
-          let activeCount = 0;
-          for (const list of Object.values(qMap)) {
-            for (const t of list) if (t.status === 'queued') activeCount++;
-          }
-
-          let desc = '';
-          let hasFailure = false;
-          for (const r of results) {
-            const ok = r.result?.success;
-            if (!ok) hasFailure = true;
-            desc += `• **${r.account}**: \`${ok ? '200 OK • Delivered' : 'Failed'}\`\n`;
-            if (r.result?.error) desc += `  › Error: \`${r.result.error}\`\n`;
-          }
-
-          const patchPayload = {
-            embeds: [
-              {
-                author: { name: 'Claude Pulse • Selected Ping Execution', url: BASE_DASHBOARD_URL, icon_url: CLAUDE_ICON_URL },
-                title: hasFailure ? '[PING NOTICE] One or more selected pings failed' : '[PING SUCCESS] Keep-Alive Dispatched',
-                description: desc.trim() || 'No accounts were pinged.',
-                color: hasFailure ? DISCORD_COLORS.WARNING : DISCORD_COLORS.SUCCESS,
-                footer: { text: `Target Accounts: ${selectedValues.join(', ')}`, icon_url: CLAUDE_ICON_URL },
-                timestamp: new Date().toISOString()
-              }
-            ],
-            components: buildControlComponents(accounts, activeCount > 0)
-          };
-
-          await fetch(`https://discord.com/api/v10/webhooks/${appId}/${token}/messages/@original`, {
-            method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(patchPayload)
-          }).catch(e => console.warn('[Discord] Patch selected ping error:', e.message));
         })());
       }
 
-      return new Response(JSON.stringify({ type: 5 }), {
+      return new Response(JSON.stringify({ type: 6 }), {
         headers: { 'Content-Type': 'application/json' }
       });
     }
@@ -1825,47 +1861,65 @@ export async function handleDiscordInteractions(request, env, ctx, helpers) {
 
       if (ctx?.waitUntil) {
         ctx.waitUntil((async () => {
-          let results;
-          if (target === 'all') {
-            results = await helpers.pingAllClaudeAccounts(env);
-          } else {
-            const accId = parseInt(target, 10);
-            results = await helpers.pingSpecificAccount(env, accId);
+          try {
+            let results;
+            if (target === 'all') {
+              results = await helpers.pingAllClaudeAccounts(env);
+            } else {
+              const accId = parseInt(target, 10);
+              results = await helpers.pingSpecificAccount(env, accId);
+            }
+
+            const qMap = await getQueueMap();
+            let activeCount = 0;
+            for (const list of Object.values(qMap)) {
+              for (const t of list) if (t.status === 'queued') activeCount++;
+            }
+
+            let summary = '';
+            let hasFailure = false;
+            for (const r of (results || [])) {
+              const ok = r.result?.success;
+              if (!ok) hasFailure = true;
+              summary += `• **${r.account}**: \`${ok ? '200 OK • Delivered' : 'Failed'}\`\n`;
+            }
+
+            const patchPayload = {
+              embeds: [
+                {
+                  author: { name: 'Claude Pulse • Keep-Alive Executed', url: BASE_DASHBOARD_URL, icon_url: CLAUDE_ICON_URL },
+                  title: hasFailure ? '[PING NOTICE] Attention Required' : '[PING EXECUTED] Keep-Alive Dispatched',
+                  description: summary.trim() || 'Keep-alive ping finished.',
+                  color: hasFailure ? DISCORD_COLORS.WARNING : DISCORD_COLORS.SUCCESS,
+                  footer: { text: 'Claude Pulse • Cloudflare Edge', icon_url: CLAUDE_ICON_URL },
+                  timestamp: new Date().toISOString()
+                }
+              ],
+              components: buildControlComponents(accounts, activeCount > 0)
+            };
+
+            await fetch(`https://discord.com/api/v10/webhooks/${appId}/${token}/messages/@original`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(patchPayload)
+            }).catch(e => console.warn('[Discord] Patch button error:', e.message));
+          } catch (err) {
+            console.error('[Discord] Patch button ping exception:', err);
+            await fetch(`https://discord.com/api/v10/webhooks/${appId}/${token}/messages/@original`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                embeds: [{
+                  author: { name: 'Claude Pulse • Keep-Alive Executed', url: BASE_DASHBOARD_URL, icon_url: CLAUDE_ICON_URL },
+                  title: '[PING ERROR] Execution Failed',
+                  description: `Edge exception during keep-alive:\n\`\`\`\n${err.message || 'Unknown error'}\n\`\`\``,
+                  color: DISCORD_COLORS.ERROR,
+                  timestamp: new Date().toISOString()
+                }],
+                components: buildControlComponents(accounts, false)
+              })
+            }).catch(() => {});
           }
-
-          const qMap = await getQueueMap();
-          let activeCount = 0;
-          for (const list of Object.values(qMap)) {
-            for (const t of list) if (t.status === 'queued') activeCount++;
-          }
-
-          let summary = '';
-          let hasFailure = false;
-          for (const r of results) {
-            const ok = r.result?.success;
-            if (!ok) hasFailure = true;
-            summary += `• **${r.account}**: \`${ok ? '200 OK • Delivered' : 'Failed'}\`\n`;
-          }
-
-          const patchPayload = {
-            embeds: [
-              {
-                author: { name: 'Claude Pulse • Keep-Alive Executed', url: BASE_DASHBOARD_URL, icon_url: CLAUDE_ICON_URL },
-                title: hasFailure ? '[PING NOTICE] Attention Required' : '[PING EXECUTED] Keep-Alive Dispatched',
-                description: summary.trim(),
-                color: hasFailure ? DISCORD_COLORS.WARNING : DISCORD_COLORS.SUCCESS,
-                footer: { text: 'Claude Pulse • Cloudflare Edge', icon_url: CLAUDE_ICON_URL },
-                timestamp: new Date().toISOString()
-              }
-            ],
-            components: buildControlComponents(accounts, activeCount > 0)
-          };
-
-          await fetch(`https://discord.com/api/v10/webhooks/${appId}/${token}/messages/@original`, {
-            method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(patchPayload)
-          }).catch(e => console.warn('[Discord] Patch button error:', e.message));
         })());
       }
 
