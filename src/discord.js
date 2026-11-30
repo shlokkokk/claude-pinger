@@ -1932,25 +1932,61 @@ export async function handleDiscordInteractions(request, env, ctx, helpers) {
     if (customId === 'force_run_next') {
       if (ctx?.waitUntil) {
         ctx.waitUntil((async () => {
-          const swept = await helpers.sweepDueTasks(env);
-          const patchPayload = {
-            embeds: [
-              {
-                title: '[QUEUE RUN] Execution Triggered',
-                description: Array.isArray(swept) && swept.length > 0
-                  ? `Swept ${swept.length} task(s):\n` + swept.map(s => `• **${s.account}**: \`${s.result?.success ? 'Success' : 'Error'}\``).join('\n')
-                  : 'Queue sweep triggered. No pending overdue tasks found.',
-                color: DISCORD_COLORS.SUCCESS,
-                timestamp: new Date().toISOString()
+          try {
+            let swept = await helpers.sweepDueTasks(env);
+            if (!Array.isArray(swept) || swept.length === 0) {
+              // Find the earliest queued task across accounts to force run
+              let targetTask = null;
+              let targetAcc = null;
+              for (const a of accounts) {
+                const tasks = await helpers.getAccountTasks(env, a.id);
+                const qTasks = tasks.filter(t => t.status === 'queued');
+                if (qTasks.length > 0) {
+                  targetTask = qTasks[0];
+                  targetAcc = a;
+                  break;
+                }
               }
-            ],
-            components: buildControlComponents(accounts, false)
-          };
-          await fetch(`https://discord.com/api/v10/webhooks/${appId}/${token}/messages/@original`, {
-            method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(patchPayload)
-          }).catch(() => {});
+
+              if (targetTask && targetAcc) {
+                const res = await helpers.pingClaudeAccount(env, targetAcc.name, targetAcc.key, targetTask.chatUrl, targetAcc.id, null, targetTask.id);
+                swept = [{ account: targetAcc.name, taskId: targetTask.id, result: res }];
+              }
+            }
+
+            const patchPayload = {
+              embeds: [
+                {
+                  title: '[QUEUE RUN] Execution Triggered',
+                  description: Array.isArray(swept) && swept.length > 0
+                    ? `Processed ${swept.length} task(s):\n` + swept.map(s => `• **${s.account}**: \`${s.result?.success ? 'Success' : (s.result?.stepError || s.result?.error || 'Error')}\``).join('\n')
+                    : 'Queue is currently empty. No pending tasks found to run.',
+                  color: (Array.isArray(swept) && swept.some(s => s.result?.success)) ? DISCORD_COLORS.SUCCESS : (Array.isArray(swept) && swept.length > 0 ? DISCORD_COLORS.ERROR : DISCORD_COLORS.WARNING),
+                  timestamp: new Date().toISOString()
+                }
+              ],
+              components: buildControlComponents(accounts, false)
+            };
+            await fetch(`https://discord.com/api/v10/webhooks/${appId}/${token}/messages/@original`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(patchPayload)
+            }).catch(() => {});
+          } catch (runErr) {
+            await fetch(`https://discord.com/api/v10/webhooks/${appId}/${token}/messages/@original`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                embeds: [{
+                  title: '[QUEUE RUN ERROR]',
+                  description: `Error executing next task:\n\`\`\`\n${runErr.message || 'Unknown error'}\n\`\`\``,
+                  color: DISCORD_COLORS.ERROR,
+                  timestamp: new Date().toISOString()
+                }],
+                components: buildControlComponents(accounts, false)
+              })
+            }).catch(() => {});
+          }
         })());
       }
 

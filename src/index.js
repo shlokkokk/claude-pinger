@@ -1523,7 +1523,7 @@ export default {
           if (!norm.valid) {
             return new Response(JSON.stringify({ error: norm.error }), { status: 400, headers: corsHeaders });
           }
-          const chatUrl = norm.fullUrl;
+          const chatUrl = norm.normalizedUrl;
 
           // Sanitize prompt: strip non-printable control characters
           const prompt = rawPrompt.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');
@@ -1895,6 +1895,16 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
     } catch { }
   }
 
+  let effectiveChatUrlHint = chatUrlHint;
+  if (!effectiveChatUrlHint && env && env.TASK_QUEUE && accountId) {
+    try {
+      const kvChat = await env.TASK_QUEUE.get(`account_default_chat_${accountId}`);
+      if (kvChat && kvChat.startsWith('https://claude.ai/chat/')) {
+        effectiveChatUrlHint = kvChat;
+      }
+    } catch { }
+  }
+
   const targetCustomUrl = queuedTask ? queuedTask.chatUrl : null;
   const promptToSend = queuedTask ? queuedTask.prompt : 'ping. Reply with "." only.';
   const isCustomTask = Boolean(queuedTask);
@@ -1903,7 +1913,7 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
     export default async ({ page, browser }) => {
       try {
         const sessionKey = ${JSON.stringify(effectiveSessionKey)};
-        const directChatUrlHint = ${JSON.stringify(chatUrlHint || null)};
+        const directChatUrlHint = ${JSON.stringify(effectiveChatUrlHint || null)};
         const targetCustomUrl = ${JSON.stringify(targetCustomUrl)};
         const promptToSend = ${JSON.stringify(promptToSend)};
         const isCustomTask = ${isCustomTask};
@@ -1980,7 +1990,7 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
                       if (Array.isArray(conversations) && conversations.length > 0) {
                         const pingChats = conversations.filter(c => {
                           const name = (c.name || '').toLowerCase().trim();
-                          return /^(claude\s*pulse|ping(\s*test)?|keep-?alive)$/i.test(name) || /\\b(claude-pulse-keepalive)\\b/i.test(name);
+                          return /^(claude\s*pulse|ping(\s*(test|reply|response|pinger|keepalive))?|keep-?alive)$/i.test(name) || /\\b(claude-pulse-keepalive)\\b/i.test(name);
                         });
 
                         if (pingChats.length > 0) {
@@ -2012,7 +2022,7 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
                 const sidebarLinks = Array.from(document.querySelectorAll('a[href*="/chat/"]'));
                 const pingLink = sidebarLinks.find(el => {
                   const text = (el.innerText || '').toLowerCase().trim();
-                  return /^(claude\s*pulse|ping(\s*test)?|keep-?alive)$/i.test(text) || /\\b(claude-pulse-keepalive)\\b/i.test(text);
+                  return /^(claude\s*pulse|ping(\s*(test|reply|response|pinger|keepalive))?|keep-?alive)$/i.test(text) || /\\b(claude-pulse-keepalive)\\b/i.test(text);
                 });
                 if (pingLink && pingLink.href) {
                   discoveredUrl = pingLink.href;
@@ -2085,22 +2095,32 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
           });
         } catch (e) {}
 
-        const inputSelector = 'div[contenteditable="true"], div[role="textbox"], textarea, p[data-placeholder], .ProseMirror, [data-testid="chat-input"]';
+        const inputSelector = '[data-testid="chat-input"], div.ProseMirror[contenteditable="true"], fieldset div[contenteditable="true"], div[contenteditable="true"][role="textbox"], div[contenteditable="true"], textarea';
         let hasInput = false;
-
+        let isAccountRateLimited = false;
         let isExhausted = false;
+
         try {
-          await p.waitForSelector(inputSelector, { timeout: 8000 });
+          await p.waitForSelector(inputSelector, { timeout: 10000 });
           
-          isExhausted = await p.evaluate(() => {
+          const limitCheck = await p.evaluate(() => {
             const bodyText = document.body ? document.body.innerText.toLowerCase() : '';
-            return bodyText.includes('conversation has grown too long') || 
-                   bodyText.includes('conversation is too long') ||
-                   bodyText.includes('message limit reached for this chat') ||
-                   bodyText.includes('out of free messages');
+            const rateLimited = bodyText.includes('out of free messages') || 
+                                bodyText.includes("you've reached your usage limit") || 
+                                bodyText.includes('usage limit until');
+            const convExhausted = bodyText.includes('conversation has grown too long') || 
+                                  bodyText.includes('conversation is too long') ||
+                                  bodyText.includes('message limit reached for this chat');
+            return { rateLimited, convExhausted };
           });
 
-          if (isExhausted) {
+          isAccountRateLimited = limitCheck.rateLimited;
+          isExhausted = limitCheck.convExhausted;
+
+          if (isAccountRateLimited) {
+            hasInput = false;
+            stepError = 'Claude rate limit / message limit reached on this account.';
+          } else if (isExhausted) {
             hasInput = false;
             stepError = 'Conversation context limit reached on Claude.';
           } else {
@@ -2110,8 +2130,8 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
           hasInput = false;
         }
 
-        // If generic ping and no input, fallback to /new. If custom task and no input, report error
-        if (!hasInput && !isCustomTask) {
+        // If generic ping and no input (and NOT account-wide rate-limited), fallback to /new.
+        if (!hasInput && !isCustomTask && !isAccountRateLimited) {
           try {
             await p.goto('https://claude.ai/new', { waitUntil: 'domcontentloaded', timeout: 20000 });
             await p.waitForSelector(inputSelector, { timeout: 12000 });
@@ -2127,35 +2147,53 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
           try {
             await p.click(inputSelector);
             await p.focus(inputSelector);
-            
-            // 1. Insert text via DOM and trigger React/ProseMirror events
-            await p.evaluate((selector, text) => {
-              const el = document.querySelector(selector);
-              if (el) {
-                el.focus();
-                document.execCommand('selectAll', false, null);
-                document.execCommand('insertText', false, text);
-                el.dispatchEvent(new Event('input', { bubbles: true }));
-                el.dispatchEvent(new Event('change', { bubbles: true }));
-              }
-            }, inputSelector, promptToSend);
-            await new Promise(r => setTimeout(r, 400));
 
-            // Fallback keyboard type if DOM insertion didn't populate
+            // Select all existing text and delete it cleanly
+            try {
+              await p.keyboard.down('Control');
+              await p.keyboard.press('KeyA');
+              await p.keyboard.up('Control');
+              await p.keyboard.press('Backspace');
+            } catch (clearErr) {}
+            await new Promise(r => setTimeout(r, 150));
+
+            // Type the prompt using real CDP keyboard events so ProseMirror processes it natively
+            await p.keyboard.type(promptToSend);
+            await new Promise(r => setTimeout(r, 300));
+
+            // Verify text is present in the editor; if not, fallback to DOM insertion
             const currentVal = await p.evaluate((selector) => {
               const el = document.querySelector(selector);
               return el ? (el.innerText || el.textContent || '').trim() : '';
             }, inputSelector);
+
             if (!currentVal) {
-              await p.keyboard.type(promptToSend);
-              await new Promise(r => setTimeout(r, 400));
+              await p.evaluate((selector, text) => {
+                const el = document.querySelector(selector);
+                if (el) {
+                  el.focus();
+                  document.execCommand('selectAll', false, null);
+                  document.execCommand('insertText', false, text);
+                  el.dispatchEvent(new Event('input', { bubbles: true }));
+                  el.dispatchEvent(new Event('change', { bubbles: true }));
+                }
+              }, inputSelector, promptToSend);
+              await new Promise(r => setTimeout(r, 300));
             }
 
-            // 2. Click send button or press Enter
+            // Click the TRUE send button
             let clickedSend = false;
             try {
               clickedSend = await p.evaluate(() => {
-                const sendBtn = document.querySelector('button[aria-label*="Send"], button[aria-label*="send"], button[type="submit"], button[data-testid="send-button"], fieldset button[type="submit"], fieldset button:not([disabled])');
+                const buttons = Array.from(document.querySelectorAll('button'));
+                const sendBtn = buttons.find(b => {
+                  const label = (b.getAttribute('aria-label') || '').toLowerCase();
+                  const testId = (b.getAttribute('data-testid') || '').toLowerCase();
+                  const isSend = label.includes('send') || testId.includes('send');
+                  const isExcluded = label.includes('upload') || label.includes('attach') || label.includes('file') || label.includes('model') || label.includes('menu');
+                  return isSend && !isExcluded;
+                });
+
                 if (sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true') {
                   sendBtn.click();
                   return true;
@@ -2164,36 +2202,76 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
               });
             } catch (btnErr) {}
 
-            if (!clickedSend) {
+            // ALWAYS also press Enter while focused in the editor to ensure submission
+            try {
+              await p.focus(inputSelector);
               await p.keyboard.press('Enter');
+            } catch (enterErr) {}
+
+            // Poll for submission confirmation (up to 7.5 seconds)
+            let submittedSuccessfully = false;
+            let finalUrl = p.url();
+            const pollStart = Date.now();
+
+            while (Date.now() - pollStart < 7500) {
+              const currentUrl = p.url();
+              finalUrl = currentUrl;
+
+              const check = await p.evaluate((selector, promptText) => {
+                const body = document.body ? document.body.innerText.toLowerCase() : '';
+                const isRateLimited = body.includes('out of free messages') || 
+                                      body.includes("you've reached your usage limit") || 
+                                      body.includes('message limit reached') ||
+                                      body.includes('usage limit until') ||
+                                      body.includes('try again at');
+                const hasStop = !!document.querySelector('button[aria-label*="Stop"], [data-testid="stop-button"]');
+                const hasStreaming = !!document.querySelector('.font-claude-message, [data-is-streaming="true"]');
+                const hasUserMessage = Array.from(document.querySelectorAll('[data-test-render-count], .font-user-message, div[class*="font-user"]')).some(el => (el.innerText || '').includes(promptText.slice(0, 15)));
+                const inputEl = document.querySelector(selector);
+                const inputEmpty = inputEl ? ((inputEl.innerText || inputEl.textContent || '').trim() === '') : false;
+
+                return { isRateLimited, hasStop, hasStreaming, hasUserMessage, inputEmpty };
+              }, inputSelector, promptToSend);
+
+              if (check.isRateLimited) {
+                stepError = 'Claude rate limit / message limit reached on this account.';
+                submittedSuccessfully = false;
+                break;
+              }
+
+              // Check 1: Started on /new and now redirected to /chat/<uuid>
+              if (destination.includes('/new') && currentUrl.includes('/chat/')) {
+                submittedSuccessfully = true;
+                break;
+              }
+
+              // Check 2: In existing chat, streaming started, stop button visible, or user message rendered
+              if (destination.includes('/chat/') && (check.hasStop || check.hasStreaming || check.hasUserMessage)) {
+                submittedSuccessfully = true;
+                break;
+              }
+
+              // Check 3: Current URL is /chat/ and input was cleared
+              if (currentUrl.includes('/chat/') && check.inputEmpty) {
+                submittedSuccessfully = true;
+                break;
+              }
+
+              await new Promise(r => setTimeout(r, 600));
             }
 
-            // 3. Hold session for 4.5 seconds so Anthropic receives payload and starts generation
-            await new Promise(r => setTimeout(r, 4500));
-
-            // 4. Verify message dispatch status
-            const statusCheck = await p.evaluate((selector) => {
-              const body = document.body ? document.body.innerText.toLowerCase() : '';
-              const isRateLimited = body.includes('out of free messages') || 
-                                    body.includes("you've reached your usage limit") || 
-                                    body.includes('message limit reached') ||
-                                    body.includes('usage limit until');
-              const hasStop = !!document.querySelector('button[aria-label*="Stop"], [data-testid="stop-button"]');
-              const hasStreaming = !!document.querySelector('.font-claude-message, [data-is-streaming="true"]');
-              const el = document.querySelector(selector);
-              const isEmpty = el ? ((el.innerText || el.textContent || '').trim() === '') : false;
-
-              return { isRateLimited, sent: hasStop || hasStreaming || isEmpty };
-            }, inputSelector);
-
-            if (statusCheck.isRateLimited) {
-              stepError = 'Claude rate limit / message limit reached on this account.';
-              actionExecuted = false;
-            } else {
-              actionExecuted = true;
+            if (!submittedSuccessfully && !stepError) {
+              if (finalUrl.includes('/new')) {
+                stepError = 'Message failed to submit on Claude web: chat was not created (remained on /new).';
+              } else {
+                stepError = 'Message failed to submit on Claude web: no generation or message confirmation detected.';
+              }
             }
+
+            actionExecuted = submittedSuccessfully;
           } catch (typeErr) {
             stepError = 'Failed typing or submitting message: ' + typeErr.message;
+            actionExecuted = false;
           }
         }
 
@@ -2281,10 +2359,13 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
     }
 
     // Whenever an account ping succeeds (routine keep-alive or custom task),
-    // clear any session expiry debounce flag so future failures can alert immediately.
+    // clear any session expiry debounce flag and cache default chat URL if created
     if (result && result.success && env && env.TASK_QUEUE && accountId) {
       try {
         await env.TASK_QUEUE.delete(`alert_session_expired_${accountId}`);
+        if (result.url && result.url.startsWith('https://claude.ai/chat/') && !isCustomTask) {
+          await env.TASK_QUEUE.put(`account_default_chat_${accountId}`, result.url, { expirationTtl: 86400 * 30 });
+        }
       } catch (e) { }
     }
 
@@ -2377,6 +2458,49 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
           await saveAccountTasks(env, accountId, allTasks);
           await notifyTaskScheduler(env, { action: 'delete', taskId: queuedTask.id });
 
+          // If the task originated from Discord, patch the card to show failure state and retire action buttons
+          if (queuedTask.discordMessageId && queuedTask.discordChannelId && env.DISCORD_BOT_TOKEN) {
+            try {
+              await fetch(`https://discord.com/api/v10/channels/${queuedTask.discordChannelId}/messages/${queuedTask.discordMessageId}`, {
+                method: 'PATCH',
+                headers: {
+                  'Authorization': `Bot ${env.DISCORD_BOT_TOKEN}`,
+                  'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({
+                  embeds: [{
+                    author: {
+                      name: 'Claude Pulse • Autopilot Execution',
+                      url: 'https://claude-pinger.claude-pinger.workers.dev',
+                      icon_url: 'https://raw.githubusercontent.com/shlokkokk/claude-pinger/main/claude-pulse-icon-512.png'
+                    },
+                    title: `[TASK FAILED] ${resolvedAccountName}`,
+                    description: `Scheduled task failed: \`${failedTask.error}\``,
+                    color: 0xef4444,
+                    fields: [
+                      { name: 'Account', value: `\`${resolvedAccountName}\` [ID #${accountId}]`, inline: true },
+                      { name: 'Status', value: '`Execution Failed`', inline: true },
+                      ...(queuedTask.chatUrl ? [{ name: 'Chat', value: `\`${queuedTask.chatUrl.replace('https://claude.ai/chat/', '')}\``, inline: false }] : [])
+                    ],
+                    footer: { text: `Task ID: ${queuedTask.id} • Failed` },
+                    timestamp: new Date().toISOString()
+                  }],
+                  components: (queuedTask.chatUrl && queuedTask.chatUrl.startsWith('http')) ? [
+                    {
+                      type: 1,
+                      components: [
+                        { type: 2, style: 5, label: 'Open Claude Chat', url: queuedTask.chatUrl },
+                        { type: 2, style: 5, label: 'Web Dashboard', url: 'https://claude-pinger.claude-pinger.workers.dev' }
+                      ]
+                    }
+                  ] : []
+                })
+              });
+            } catch (patchErr) {
+              console.warn('[discord] Error updating failed task card:', patchErr.message);
+            }
+          }
+
           await sendNotification(env, {
             type: 'task_failed',
             accountName: resolvedAccountName,
@@ -2387,12 +2511,19 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
             taskId: queuedTask.id
           });
 
-          // Resilience Fallback: run normal ping so account 5-hour window is preserved
-          console.warn(`Custom task failed for ${accountName}. Dispatching fallback keep-alive ping...`);
-          try {
-            await pingClaudeAccount(env, accountName, effectiveSessionKey, null, accountId);
-          } catch (fbErr) {
-            console.error(`Fallback ping failed:`, fbErr.message);
+          // Resilience Fallback: run normal ping only if error was NOT session dead or rate limit lockout
+          const isRateLimitError = failedTask.error && (
+            failedTask.error.toLowerCase().includes('rate limit') ||
+            failedTask.error.toLowerCase().includes('limit reached') ||
+            failedTask.error.toLowerCase().includes('out of free messages')
+          );
+          if (!isSessionDead && !isRateLimitError) {
+            console.warn(`Custom task failed for ${accountName}. Dispatching fallback keep-alive ping...`);
+            try {
+              await pingClaudeAccount(env, accountName, effectiveSessionKey, null, accountId);
+            } catch (fbErr) {
+              console.error(`Fallback ping failed:`, fbErr.message);
+            }
           }
         }
       } catch (kvWriteErr) {
