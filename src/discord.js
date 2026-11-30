@@ -960,7 +960,7 @@ export function buildDigestEmbed(accounts, queueMap = {}) {
  * - On failure: [Retry Execution], Open Claude Chat, Web Dashboard.
  * - On session expired: [Verify Session], Cloudflare Secrets, Web Dashboard.
  */
-export function buildContextualAlert(type, { accountName, accountId, prompt, url, pageTitle, error, responseSnippet, fullResponse, hasMoreQueuedTasks, taskId }) {
+export function buildContextualAlert(type, { accountName, accountId, prompt, url, pageTitle, error, responseSnippet, fullResponse, hasMoreQueuedTasks, taskId, deferredTimestamp, rateLimitNotice }) {
   const shortName = accountName || `Account #${accountId || 1}`;
   const displayPrompt = String(prompt || 'continue');
   const safePrompt = displayPrompt.length > 350 ? (displayPrompt.substring(0, 347) + '...') : displayPrompt;
@@ -1063,6 +1063,50 @@ export function buildContextualAlert(type, { accountName, accountId, prompt, url
       label: 'Retry Execution',
       custom_id: `retry_task_${taskId || 'latest'}`
     });
+
+    if (url && url.startsWith('http')) {
+      actionRow.push({
+        type: 2,
+        style: 5,
+        label: 'Open Claude Chat',
+        url: url
+      });
+    }
+
+    actionRow.push({
+      type: 2,
+      style: 5,
+      label: 'Web Dashboard',
+      url: BASE_DASHBOARD_URL
+    });
+  } else if (type === 'task_deferred') {
+    title = `[AUTO-DEFERRED] ${shortName}`;
+    color = DISCORD_COLORS.WARNING;
+    description = 'Claude rate limit reached. Task was automatically rescheduled for after the reset window (+2m buffer).';
+
+    const deferredSec = deferredTimestamp ? Math.floor(deferredTimestamp / 1000) : null;
+    fields = [
+      {
+        name: 'Account',
+        value: `\`${shortName}\` [ID #${accountId || 1}]`,
+        inline: true
+      },
+      {
+        name: 'Rescheduled For',
+        value: deferredSec ? `<t:${deferredSec}:t> (<t:${deferredSec}:R>)` : '`Next Available Window`',
+        inline: true
+      },
+      {
+        name: 'Rate Limit Notice',
+        value: `\`${rateLimitNotice || error || 'Usage limit reached'}\``,
+        inline: false
+      },
+      {
+        name: 'Queued Prompt',
+        value: `\`\`\`text\n${safePrompt}\n\`\`\``,
+        inline: false
+      }
+    ];
 
     if (url && url.startsWith('http')) {
       actionRow.push({

@@ -243,12 +243,12 @@ function escapeTelegramHtml(str) {
     .replace(/>/g, '&gt;');
 }
 
-export async function sendNotification(env, { type, accountName, accountId, prompt, url, pageTitle, error, responseSnippet, fullResponse, taskId }) {
+export async function sendNotification(env, { type, accountName, accountId, prompt, url, pageTitle, error, responseSnippet, fullResponse, taskId, deferredTimestamp, rateLimitNotice }) {
   if (!env) return;
   const tgToken = env.TELEGRAM_BOT_TOKEN;
   const tgChatId = env.TELEGRAM_CHAT_ID;
   let discordWebhook = env.DISCORD_WEBHOOK_URL;
-  if (type === 'task_completed' || type === 'task_failed') {
+  if (type === 'task_completed' || type === 'task_failed' || type === 'task_deferred') {
     discordWebhook = env.DISCORD_WEBHOOK_TASKS || env.DISCORD_WEBHOOK_URL || null;
   } else if (type === 'session_expired' || type === 'scheduler_error') {
     discordWebhook = env.DISCORD_WEBHOOK_ALARMS || env.DISCORD_WEBHOOK_URL || null;
@@ -338,6 +338,17 @@ export async function sendNotification(env, { type, accountName, accountId, prom
       `❌ <b>Error:</b> ${safeError}\n\n` +
       `<i>Dispatched fallback keep-alive ping automatically to preserve rolling 5-hour window.</i>`;
     color = 0xffb020;
+  } else if (type === 'task_deferred') {
+    const istDeferredStr = deferredTimestamp
+      ? new Date(deferredTimestamp + 5.5 * 3600000).toISOString().replace('T', ' ').slice(11, 16) + ' IST'
+      : 'after limit reset';
+    title = `⏳ Task Auto-Deferred (Rate Limit): ${shortName}`;
+    message = `<b>Claude Pulse Auto-Reschedule</b>\n\n` +
+      `<b>Account:</b> ${accountHeader}\n` +
+      `<b>Prompt:</b> "${safePrompt}"\n` +
+      `<b>Rate Limit Notice:</b> ${escapeTelegramHtml(rateLimitNotice || safeError)}\n` +
+      `<b>Rescheduled For:</b> <code>${istDeferredStr}</code> (+2m safety buffer)`;
+    color = 0xf59e0b;
   } else if (type === 'scheduler_error') {
     title = `⚠️ Edge Scheduler Alert`;
     message = `<b>Claude Pulse Scheduler Alert</b>\n\n` +
@@ -372,7 +383,7 @@ export async function sendNotification(env, { type, accountName, accountId, prom
 
   // 2. Dispatch Discord Webhook / Bot Alert
   let channelId = null;
-  if (type === 'task_completed' || type === 'task_failed') {
+  if (type === 'task_completed' || type === 'task_failed' || type === 'task_deferred') {
     channelId = env.DISCORD_CHANNEL_TASKS || null;
   } else if (type === 'session_expired' || type === 'scheduler_error') {
     channelId = env.DISCORD_CHANNEL_ALARMS || null;
@@ -400,7 +411,9 @@ export async function sendNotification(env, { type, accountName, accountId, prom
         responseSnippet,
         fullResponse,
         taskId,
-        hasMoreQueuedTasks
+        hasMoreQueuedTasks,
+        deferredTimestamp,
+        rateLimitNotice
       });
 
       let sentViaBot = false;
@@ -2099,25 +2112,64 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
         let hasInput = false;
         let isAccountRateLimited = false;
         let isExhausted = false;
+        let rateLimitNotice = null;
+        let invalidCachedChat = false;
+        let createdNewChatUuid = null;
+
+        // Dismiss any transient onboarding / "What's new" / release-notes modal if present
+        try {
+          const dismissedModal = await p.evaluate(() => {
+            const dialog = document.querySelector('[role="dialog"]');
+            if (dialog) {
+              const closeBtn = dialog.querySelector('button[aria-label*="Close"], button[aria-label*="close"], button[aria-label*="Dismiss"]');
+              if (closeBtn) {
+                closeBtn.click();
+                return true;
+              }
+            }
+            return false;
+          });
+          if (!dismissedModal) {
+            await p.keyboard.press('Escape').catch(() => {});
+          }
+          await new Promise(r => setTimeout(r, 150));
+        } catch (modalErr) {}
 
         try {
           await p.waitForSelector(inputSelector, { timeout: 10000 });
           
           const limitCheck = await p.evaluate(() => {
-            const bodyText = document.body ? document.body.innerText.toLowerCase() : '';
+            const rawText = document.body ? document.body.innerText : '';
+            const bodyText = rawText.toLowerCase();
             const rateLimited = bodyText.includes('out of free messages') || 
                                 bodyText.includes("you've reached your usage limit") || 
                                 bodyText.includes('usage limit until');
             const convExhausted = bodyText.includes('conversation has grown too long') || 
                                   bodyText.includes('conversation is too long') ||
                                   bodyText.includes('message limit reached for this chat');
-            return { rateLimited, convExhausted };
+            const notFound = bodyText.includes('conversation not found') ||
+                             bodyText.includes('chat not found') ||
+                             bodyText.includes('this conversation does not exist');
+            const noticeMatch = rawText.match(/([^\\n.]*(?:out of free messages|usage limit|message limit reached|try again)[^\\n.]*)/i);
+            return {
+              rateLimited,
+              convExhausted,
+              notFound,
+              noticeText: noticeMatch ? noticeMatch[1].trim().slice(0, 180) : null
+            };
           });
 
           isAccountRateLimited = limitCheck.rateLimited;
           isExhausted = limitCheck.convExhausted;
+          if (limitCheck.noticeText) rateLimitNotice = limitCheck.noticeText;
 
-          if (isAccountRateLimited) {
+          if (limitCheck.notFound) {
+            hasInput = false;
+            if (!isCustomTask && directChatUrlHint && destination === directChatUrlHint) {
+              invalidCachedChat = true;
+            }
+            stepError = 'Target conversation was deleted or not found on Claude.';
+          } else if (isAccountRateLimited) {
             hasInput = false;
             stepError = 'Claude rate limit / message limit reached on this account.';
           } else if (isExhausted) {
@@ -2128,12 +2180,17 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
           }
         } catch (waitErr) {
           hasInput = false;
+          if (!isCustomTask && directChatUrlHint && destination === directChatUrlHint) {
+            invalidCachedChat = true;
+          }
         }
 
         // If generic ping and no input (and NOT account-wide rate-limited), fallback to /new.
+        let activeDestination = destination;
         if (!hasInput && !isCustomTask && !isAccountRateLimited) {
           try {
-            await p.goto('https://claude.ai/new', { waitUntil: 'domcontentloaded', timeout: 20000 });
+            activeDestination = 'https://claude.ai/new';
+            await p.goto(activeDestination, { waitUntil: 'domcontentloaded', timeout: 20000 });
             await p.waitForSelector(inputSelector, { timeout: 12000 });
             hasInput = true;
           } catch (e) {
@@ -2157,8 +2214,18 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
             } catch (clearErr) {}
             await new Promise(r => setTimeout(r, 150));
 
-            // Type the prompt using real CDP keyboard events so ProseMirror processes it natively
-            await p.keyboard.type(promptToSend);
+            // Type the prompt line-by-line using Shift+Enter for newlines so multi-line prompts never submit early
+            const lines = String(promptToSend).split(/\\r?\\n/);
+            for (let i = 0; i < lines.length; i++) {
+              if (lines[i].length > 0) {
+                await p.keyboard.type(lines[i]);
+              }
+              if (i < lines.length - 1) {
+                await p.keyboard.down('Shift');
+                await p.keyboard.press('Enter');
+                await p.keyboard.up('Shift');
+              }
+            }
             await new Promise(r => setTimeout(r, 300));
 
             // Verify text is present in the editor; if not, fallback to DOM insertion
@@ -2211,48 +2278,82 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
             // Poll for submission confirmation (up to 7.5 seconds)
             let submittedSuccessfully = false;
             let finalUrl = p.url();
+            const startedOnNew = activeDestination.includes('/new');
             const pollStart = Date.now();
 
             while (Date.now() - pollStart < 7500) {
               const currentUrl = p.url();
               finalUrl = currentUrl;
 
+              if (startedOnNew && currentUrl.includes('/chat/') && !createdNewChatUuid) {
+                const uuidMatch = currentUrl.match(/\\/chat\\/([0-9a-f-]{36})/i);
+                if (uuidMatch) createdNewChatUuid = uuidMatch[1];
+              }
+
               const check = await p.evaluate((selector, promptText) => {
-                const body = document.body ? document.body.innerText.toLowerCase() : '';
+                const rawText = document.body ? document.body.innerText : '';
+                const body = rawText.toLowerCase();
                 const isRateLimited = body.includes('out of free messages') || 
                                       body.includes("you've reached your usage limit") || 
                                       body.includes('message limit reached') ||
                                       body.includes('usage limit until') ||
                                       body.includes('try again at');
+                const noticeMatch = rawText.match(/([^\\n.]*(?:out of free messages|usage limit|message limit reached|try again)[^\\n.]*)/i);
                 const hasStop = !!document.querySelector('button[aria-label*="Stop"], [data-testid="stop-button"]');
                 const hasStreaming = !!document.querySelector('.font-claude-message, [data-is-streaming="true"]');
                 const hasUserMessage = Array.from(document.querySelectorAll('[data-test-render-count], .font-user-message, div[class*="font-user"]')).some(el => (el.innerText || '').includes(promptText.slice(0, 15)));
                 const inputEl = document.querySelector(selector);
                 const inputEmpty = inputEl ? ((inputEl.innerText || inputEl.textContent || '').trim() === '') : false;
 
-                return { isRateLimited, hasStop, hasStreaming, hasUserMessage, inputEmpty };
+                return {
+                  isRateLimited,
+                  noticeText: noticeMatch ? noticeMatch[1].trim().slice(0, 180) : null,
+                  hasStop,
+                  hasStreaming,
+                  hasUserMessage,
+                  inputEmpty
+                };
               }, inputSelector, promptToSend);
 
               if (check.isRateLimited) {
+                if (check.noticeText) rateLimitNotice = check.noticeText;
                 stepError = 'Claude rate limit / message limit reached on this account.';
                 submittedSuccessfully = false;
+
+                // Safely delete ONLY the newly-created failed chat if we started from /new during this exact run
+                if (startedOnNew && createdNewChatUuid) {
+                  try {
+                    await p.evaluate(async (uuid) => {
+                      const orgsRes = await fetch('/api/organizations', { credentials: 'include' });
+                      if (orgsRes.ok) {
+                        const orgs = await orgsRes.json();
+                        if (Array.isArray(orgs) && orgs.length > 0) {
+                          await fetch('/api/organizations/' + orgs[0].uuid + '/chat_conversations/' + uuid, {
+                            method: 'DELETE',
+                            credentials: 'include'
+                          });
+                        }
+                      }
+                    }, createdNewChatUuid);
+                  } catch (delErr) {}
+                }
                 break;
               }
 
-              // Check 1: Started on /new and now redirected to /chat/<uuid>
-              if (destination.includes('/new') && currentUrl.includes('/chat/')) {
+              // Check 1: Started on /new and now redirected to /chat/<uuid> (wait at least 1.5s or until streaming/stop appears so rate-limit banners can render)
+              if (startedOnNew && currentUrl.includes('/chat/') && (check.hasStop || check.hasStreaming || (Date.now() - pollStart >= 1500))) {
                 submittedSuccessfully = true;
                 break;
               }
 
               // Check 2: In existing chat, streaming started, stop button visible, or user message rendered
-              if (destination.includes('/chat/') && (check.hasStop || check.hasStreaming || check.hasUserMessage)) {
+              if (activeDestination.includes('/chat/') && (check.hasStop || check.hasStreaming || check.hasUserMessage)) {
                 submittedSuccessfully = true;
                 break;
               }
 
-              // Check 3: Current URL is /chat/ and input was cleared
-              if (currentUrl.includes('/chat/') && check.inputEmpty) {
+              // Check 3: Current URL is /chat/ and input was cleared (after 1.2s so rate limit has time to show)
+              if (currentUrl.includes('/chat/') && check.inputEmpty && (Date.now() - pollStart >= 1200)) {
                 submittedSuccessfully = true;
                 break;
               }
@@ -2277,7 +2378,7 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
 
         return { 
           success: actionExecuted, 
-          url: p ? p.url() : (targetCustomUrl || destination),
+          url: p ? p.url() : (targetCustomUrl || activeDestination),
           pageTitle,
           accountSnippet,
           actionExecuted,
@@ -2285,6 +2386,8 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
           cleanedUpSpamCount,
           isCustomTask,
           promptSent: promptToSend,
+          rateLimitNotice,
+          invalidCachedChat,
           stepError
         };
       } catch (fatalErr) {
@@ -2304,13 +2407,36 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
   `;
 
   try {
-    const response = await fetch('https://production-sfo.browserless.io/function?token=' + TOKEN, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        code: browserlessCode
-      })
-    });
+    let response = null;
+    let lastFetchErr = null;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        response = await fetch('https://production-sfo.browserless.io/function?token=' + TOKEN, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            code: browserlessCode
+          })
+        });
+        if (response.status === 429 || response.status >= 500) {
+          if (attempt < 3) {
+            console.warn(`Browserless returned ${response.status} on attempt ${attempt}, retrying in ${attempt * 2}s...`);
+            await new Promise(r => setTimeout(r, attempt * 2000));
+            continue;
+          }
+        }
+        break;
+      } catch (fetchErr) {
+        lastFetchErr = fetchErr;
+        if (attempt < 3) {
+          console.warn(`Browserless fetch error on attempt ${attempt}: ${fetchErr.message}, retrying...`);
+          await new Promise(r => setTimeout(r, attempt * 2000));
+        }
+      }
+    }
+    if (!response && lastFetchErr) {
+      throw lastFetchErr;
+    }
 
     let result;
     if (!response.ok) {
@@ -2329,6 +2455,12 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
 
     if (result && result.error && !result.stepError) {
       result.stepError = result.error;
+    }
+
+    if (result && result.invalidCachedChat && env && env.TASK_QUEUE && accountId) {
+      try {
+        await env.TASK_QUEUE.delete(`account_default_chat_${accountId}`);
+      } catch (e) { }
     }
 
     if (result && result.accountSnippet && env && env.TASK_QUEUE && accountId) {
@@ -2447,82 +2579,156 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
             taskId: queuedTask.id
           });
         } else {
-          const failedTask = {
-            ...queuedTask,
-            status: 'failed',
-            failedAt: new Date().toISOString(),
-            error: result?.stepError || result?.error || 'Execution failed'
-          };
-          if (taskIdx >= 0) allTasks[taskIdx] = failedTask;
-          else allTasks.push(failedTask);
-          await saveAccountTasks(env, accountId, allTasks);
-          await notifyTaskScheduler(env, { action: 'delete', taskId: queuedTask.id });
+          const errorMsg = result?.stepError || result?.error || 'Execution failed';
+          const isRateLimitError = errorMsg && (
+            errorMsg.toLowerCase().includes('rate limit') ||
+            errorMsg.toLowerCase().includes('limit reached') ||
+            errorMsg.toLowerCase().includes('out of free messages')
+          );
 
-          // If the task originated from Discord, patch the card to show failure state and retire action buttons
-          if (queuedTask.discordMessageId && queuedTask.discordChannelId && env.DISCORD_BOT_TOKEN) {
-            try {
-              await fetch(`https://discord.com/api/v10/channels/${queuedTask.discordChannelId}/messages/${queuedTask.discordMessageId}`, {
-                method: 'PATCH',
-                headers: {
-                  'Authorization': `Bot ${env.DISCORD_BOT_TOKEN}`,
-                  'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({
-                  embeds: [{
-                    author: {
-                      name: 'Claude Pulse • Autopilot Execution',
-                      url: 'https://claude-pinger.claude-pinger.workers.dev',
-                      icon_url: 'https://raw.githubusercontent.com/shlokkokk/claude-pinger/main/claude-pulse-icon-512.png'
+          // Auto-Reschedule on Rate Limit if we can parse the exact reset time
+          let autoDeferred = false;
+          if (isRateLimitError && (queuedTask.autoRescheduleCount || 0) < 3) {
+            const resetTimeStr = parseResetTimeFromNotice(result?.rateLimitNotice || errorMsg);
+            const resetTs = resetTimeStr ? calculateTargetTimestamp(resetTimeStr) : null;
+            if (resetTs && resetTs > Date.now()) {
+              const deferredTs = resetTs + 120000; // +2 minutes safety buffer after reset
+              const deferredTask = {
+                ...queuedTask,
+                status: 'queued',
+                targetType: 'time',
+                targetTime: resetTimeStr,
+                targetTimestamp: deferredTs,
+                autoRescheduleCount: (queuedTask.autoRescheduleCount || 0) + 1,
+                lastError: result?.rateLimitNotice || errorMsg
+              };
+              if (taskIdx >= 0) allTasks[taskIdx] = deferredTask;
+              else allTasks.push(deferredTask);
+              await saveAccountTasks(env, accountId, allTasks);
+              await notifyTaskScheduler(env, { action: 'upsert', task: deferredTask });
+
+              if (queuedTask.discordMessageId && queuedTask.discordChannelId && env.DISCORD_BOT_TOKEN) {
+                try {
+                  const deferredSec = Math.floor(deferredTs / 1000);
+                  await fetch(`https://discord.com/api/v10/channels/${queuedTask.discordChannelId}/messages/${queuedTask.discordMessageId}`, {
+                    method: 'PATCH',
+                    headers: {
+                      'Authorization': `Bot ${env.DISCORD_BOT_TOKEN}`,
+                      'Content-Type': 'application/json'
                     },
-                    title: `[TASK FAILED] ${resolvedAccountName}`,
-                    description: `Scheduled task failed: \`${failedTask.error}\``,
-                    color: 0xef4444,
-                    fields: [
-                      { name: 'Account', value: `\`${resolvedAccountName}\` [ID #${accountId}]`, inline: true },
-                      { name: 'Status', value: '`Execution Failed`', inline: true },
-                      ...(queuedTask.chatUrl ? [{ name: 'Chat', value: `\`${queuedTask.chatUrl.replace('https://claude.ai/chat/', '')}\``, inline: false }] : [])
-                    ],
-                    footer: { text: `Task ID: ${queuedTask.id} • Failed` },
-                    timestamp: new Date().toISOString()
-                  }],
-                  components: (queuedTask.chatUrl && queuedTask.chatUrl.startsWith('http')) ? [
-                    {
-                      type: 1,
-                      components: [
-                        { type: 2, style: 5, label: 'Open Claude Chat', url: queuedTask.chatUrl },
-                        { type: 2, style: 5, label: 'Web Dashboard', url: 'https://claude-pinger.claude-pinger.workers.dev' }
-                      ]
-                    }
-                  ] : []
-                })
+                    body: JSON.stringify({
+                      embeds: [{
+                        author: {
+                          name: 'Claude Pulse • Autopilot Auto-Deferred',
+                          url: 'https://claude-pinger.claude-pinger.workers.dev',
+                          icon_url: 'https://raw.githubusercontent.com/shlokkokk/claude-pinger/main/claude-pulse-icon-512.png'
+                        },
+                        title: `[AUTO-DEFERRED] ${resolvedAccountName}`,
+                        description: 'Rate limit reached on Claude. Task was automatically rescheduled for after the limit resets.',
+                        color: 0xf59e0b,
+                        fields: [
+                          { name: 'Account', value: `\`${resolvedAccountName}\` [ID #${accountId}]`, inline: true },
+                          { name: 'Rescheduled For', value: `<t:${deferredSec}:t> (<t:${deferredSec}:R>)`, inline: true },
+                          { name: 'Notice', value: `\`${result?.rateLimitNotice || errorMsg}\``, inline: false }
+                        ],
+                        footer: { text: `Task ID: ${queuedTask.id} • Attempt #${deferredTask.autoRescheduleCount}` },
+                        timestamp: new Date().toISOString()
+                      }]
+                    })
+                  });
+                } catch (patchErr) {
+                  console.warn('[discord] Error updating deferred task card:', patchErr.message);
+                }
+              }
+
+              await sendNotification(env, {
+                type: 'task_deferred',
+                accountName: resolvedAccountName,
+                accountId,
+                prompt: promptToSend,
+                url: result?.url || queuedTask.chatUrl,
+                error: errorMsg,
+                taskId: queuedTask.id,
+                deferredTimestamp: deferredTs,
+                rateLimitNotice: result?.rateLimitNotice || errorMsg
               });
-            } catch (patchErr) {
-              console.warn('[discord] Error updating failed task card:', patchErr.message);
+              autoDeferred = true;
             }
           }
 
-          await sendNotification(env, {
-            type: 'task_failed',
-            accountName: resolvedAccountName,
-            accountId,
-            prompt: promptToSend,
-            url: result?.url || queuedTask.chatUrl,
-            error: failedTask.error,
-            taskId: queuedTask.id
-          });
+          if (!autoDeferred) {
+            const failedTask = {
+              ...queuedTask,
+              status: 'failed',
+              failedAt: new Date().toISOString(),
+              error: errorMsg
+            };
+            if (taskIdx >= 0) allTasks[taskIdx] = failedTask;
+            else allTasks.push(failedTask);
+            await saveAccountTasks(env, accountId, allTasks);
+            await notifyTaskScheduler(env, { action: 'delete', taskId: queuedTask.id });
 
-          // Resilience Fallback: run normal ping only if error was NOT session dead or rate limit lockout
-          const isRateLimitError = failedTask.error && (
-            failedTask.error.toLowerCase().includes('rate limit') ||
-            failedTask.error.toLowerCase().includes('limit reached') ||
-            failedTask.error.toLowerCase().includes('out of free messages')
-          );
-          if (!isSessionDead && !isRateLimitError) {
-            console.warn(`Custom task failed for ${accountName}. Dispatching fallback keep-alive ping...`);
-            try {
-              await pingClaudeAccount(env, accountName, effectiveSessionKey, null, accountId);
-            } catch (fbErr) {
-              console.error(`Fallback ping failed:`, fbErr.message);
+            // If the task originated from Discord, patch the card to show failure state and retire action buttons
+            if (queuedTask.discordMessageId && queuedTask.discordChannelId && env.DISCORD_BOT_TOKEN) {
+              try {
+                await fetch(`https://discord.com/api/v10/channels/${queuedTask.discordChannelId}/messages/${queuedTask.discordMessageId}`, {
+                  method: 'PATCH',
+                  headers: {
+                    'Authorization': `Bot ${env.DISCORD_BOT_TOKEN}`,
+                    'Content-Type': 'application/json'
+                  },
+                  body: JSON.stringify({
+                    embeds: [{
+                      author: {
+                        name: 'Claude Pulse • Autopilot Execution',
+                        url: 'https://claude-pinger.claude-pinger.workers.dev',
+                        icon_url: 'https://raw.githubusercontent.com/shlokkokk/claude-pinger/main/claude-pulse-icon-512.png'
+                      },
+                      title: `[TASK FAILED] ${resolvedAccountName}`,
+                      description: `Scheduled task failed: \`${failedTask.error}\``,
+                      color: 0xef4444,
+                      fields: [
+                        { name: 'Account', value: `\`${resolvedAccountName}\` [ID #${accountId}]`, inline: true },
+                        { name: 'Status', value: '`Execution Failed`', inline: true },
+                        ...(queuedTask.chatUrl ? [{ name: 'Chat', value: `\`${queuedTask.chatUrl.replace('https://claude.ai/chat/', '')}\``, inline: false }] : [])
+                      ],
+                      footer: { text: `Task ID: ${queuedTask.id} • Failed` },
+                      timestamp: new Date().toISOString()
+                    }],
+                    components: (queuedTask.chatUrl && queuedTask.chatUrl.startsWith('http')) ? [
+                      {
+                        type: 1,
+                        components: [
+                          { type: 2, style: 5, label: 'Open Claude Chat', url: queuedTask.chatUrl },
+                          { type: 2, style: 5, label: 'Web Dashboard', url: 'https://claude-pinger.claude-pinger.workers.dev' }
+                        ]
+                      }
+                    ] : []
+                  })
+                });
+              } catch (patchErr) {
+                console.warn('[discord] Error updating failed task card:', patchErr.message);
+              }
+            }
+
+            await sendNotification(env, {
+              type: 'task_failed',
+              accountName: resolvedAccountName,
+              accountId,
+              prompt: promptToSend,
+              url: result?.url || queuedTask.chatUrl,
+              error: failedTask.error,
+              taskId: queuedTask.id
+            });
+
+            // Resilience Fallback: run normal ping only if error was NOT session dead or rate limit lockout
+            if (!isSessionDead && !isRateLimitError) {
+              console.warn(`Custom task failed for ${accountName}. Dispatching fallback keep-alive ping...`);
+              try {
+                await pingClaudeAccount(env, accountName, effectiveSessionKey, null, accountId);
+              } catch (fbErr) {
+                console.error(`Fallback ping failed:`, fbErr.message);
+              }
             }
           }
         }
