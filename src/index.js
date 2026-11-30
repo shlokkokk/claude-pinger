@@ -215,6 +215,40 @@ export function parseRateLimitNotice(text) {
   return rawTime;
 }
 
+export function calculateResetTimestampFromBrowser(timeStr, browserTzOffsetMinutes = 0) {
+  if (!timeStr || typeof timeStr !== 'string') return null;
+  const clean = timeStr.trim().replace(/\s*(IST|UTC|GMT|EDT|EST|CDT|CST|MDT|MST|PDT|PST)$/i, '').trim();
+  const match = clean.match(/^(\d{1,2})(?::(\d{2}))?(?:\s*(AM|PM))?$/i);
+  if (!match) return null;
+
+  let hour = parseInt(match[1], 10);
+  const min = match[2] !== undefined ? parseInt(match[2], 10) : 0;
+  const ampm = match[3] ? match[3].toUpperCase() : null;
+
+  if (ampm === 'PM' && hour < 12) hour += 12;
+  if (ampm === 'AM' && hour === 12) hour = 0;
+  if (hour < 0 || hour > 23 || min < 0 || min > 59) return null;
+
+  const offsetMs = (typeof browserTzOffsetMinutes === 'number' && !isNaN(browserTzOffsetMinutes) ? browserTzOffsetMinutes : 0) * 60000;
+  const nowMs = Date.now();
+  const localNow = new Date(nowMs - offsetMs);
+
+  let targetUtcMs = Date.UTC(
+    localNow.getUTCFullYear(),
+    localNow.getUTCMonth(),
+    localNow.getUTCDate(),
+    hour,
+    min,
+    0,
+    0
+  ) + offsetMs;
+
+  if (targetUtcMs <= nowMs - 60000) {
+    targetUtcMs += 86400000;
+  }
+  return targetUtcMs;
+}
+
 export function calculateCascadeResetTime(timeStr, bufferMins = 2) {
   if (!timeStr || typeof timeStr !== 'string') return null;
   const clean = timeStr.trim().replace(/\s*(IST|UTC|GMT)$/i, '').trim();
@@ -1936,6 +1970,10 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
           throw new Error('No browser page available');
         }
 
+        try {
+          await p.emulateTimezone('Asia/Kolkata');
+        } catch (tzErr) {}
+
         await p.setExtraHTTPHeaders({
           'accept-language': 'en-US,en;q=0.9'
         });
@@ -2376,6 +2414,11 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
           }
         }
 
+        let browserTzOffsetMinutes = 0;
+        try {
+          browserTzOffsetMinutes = await p.evaluate(() => new Date().getTimezoneOffset());
+        } catch (tzReadErr) {}
+
         return { 
           success: actionExecuted, 
           url: p ? p.url() : (targetCustomUrl || activeDestination),
@@ -2387,6 +2430,7 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
           isCustomTask,
           promptSent: promptToSend,
           rateLimitNotice,
+          browserTzOffsetMinutes,
           invalidCachedChat,
           stepError
         };
@@ -2589,8 +2633,10 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
           // Auto-Reschedule on Rate Limit if we can parse the exact reset time
           let autoDeferred = false;
           if (isRateLimitError && (queuedTask.autoRescheduleCount || 0) < 3) {
-            const resetTimeStr = parseResetTimeFromNotice(result?.rateLimitNotice || errorMsg);
-            const resetTs = resetTimeStr ? calculateTargetTimestamp(resetTimeStr) : null;
+            const resetTimeStr = parseRateLimitNotice(result?.rateLimitNotice || errorMsg);
+            const resetTs = resetTimeStr
+              ? calculateResetTimestampFromBrowser(resetTimeStr, result?.browserTzOffsetMinutes ?? 0)
+              : null;
             if (resetTs && resetTs > Date.now()) {
               const deferredTs = resetTs + 120000; // +2 minutes safety buffer after reset
               const deferredTask = {
