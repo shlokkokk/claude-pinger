@@ -2163,6 +2163,7 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
             cleanedUpSpamCount,
             isCustomTask,
             invalidCachedChat: false,
+            isBotChallenge: true,
             stepError: 'Blocked by Cloudflare anti-bot challenge ("Just a moment...") on claude.ai.'
           };
         }
@@ -2479,49 +2480,72 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
   `;
 
   try {
-    let response = null;
-    let lastFetchErr = null;
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      try {
-        response = await fetch('https://production-sfo.browserless.io/function?token=' + TOKEN, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            code: browserlessCode
-          })
-        });
-        if (response.status === 429 || response.status >= 500) {
-          if (attempt < 3) {
-            console.warn(`Browserless returned ${response.status} on attempt ${attempt}, retrying in ${attempt * 2}s...`);
+    const configuredEndpoint = env?.BROWSERLESS_URL ? env.BROWSERLESS_URL.replace(/\/+$/, '') : null;
+    const browserlessEndpoints = configuredEndpoint
+      ? [configuredEndpoint]
+      : [
+          'https://production-sfo.browserless.io/function',
+          'https://production-lon.browserless.io/function',
+          'https://production-ams.browserless.io/function'
+        ];
+
+    let result = null;
+    for (let epIdx = 0; epIdx < browserlessEndpoints.length; epIdx++) {
+      const endpointBase = browserlessEndpoints[epIdx];
+      let response = null;
+      let lastFetchErr = null;
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          response = await fetch(`${endpointBase}?token=${TOKEN}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              code: browserlessCode
+            })
+          });
+          if (response.status === 429 || response.status >= 500) {
+            if (attempt < 2) {
+              console.warn(`Browserless (${endpointBase}) returned ${response.status} on attempt ${attempt}, retrying in ${attempt * 2}s...`);
+              await new Promise(r => setTimeout(r, attempt * 2000));
+              continue;
+            }
+          }
+          break;
+        } catch (fetchErr) {
+          lastFetchErr = fetchErr;
+          if (attempt < 2) {
+            console.warn(`Browserless fetch error (${endpointBase}) on attempt ${attempt}: ${fetchErr.message}, retrying...`);
             await new Promise(r => setTimeout(r, attempt * 2000));
-            continue;
           }
         }
-        break;
-      } catch (fetchErr) {
-        lastFetchErr = fetchErr;
-        if (attempt < 3) {
-          console.warn(`Browserless fetch error on attempt ${attempt}: ${fetchErr.message}, retrying...`);
-          await new Promise(r => setTimeout(r, attempt * 2000));
-        }
       }
-    }
-    if (!response && lastFetchErr) {
-      throw lastFetchErr;
-    }
 
-    let result;
-    if (!response.ok) {
-      const errorText = await response.text();
-      console.error('Browserless API error:', response.status, errorText);
-      let parsedError = errorText;
-      try {
-        const jsonErr = JSON.parse(errorText);
-        parsedError = jsonErr.error || jsonErr.message || errorText;
-      } catch (e) { }
-      result = { success: false, status: response.status, error: parsedError, stepError: parsedError };
-    } else {
-      result = await response.json();
+      if (!response && lastFetchErr) {
+        if (epIdx < browserlessEndpoints.length - 1) continue;
+        throw lastFetchErr;
+      }
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        console.error('Browserless API error:', response.status, errorText);
+        let parsedError = errorText;
+        try {
+          const jsonErr = JSON.parse(errorText);
+          parsedError = jsonErr.error || jsonErr.message || errorText;
+        } catch (e) { }
+        result = { success: false, status: response.status, error: parsedError, stepError: parsedError };
+        if ((response.status === 429 || response.status >= 500) && epIdx < browserlessEndpoints.length - 1) {
+          continue;
+        }
+        break;
+      } else {
+        result = await response.json();
+        if (result && result.isBotChallenge && epIdx < browserlessEndpoints.length - 1) {
+          console.warn(`Browserless endpoint ${endpointBase} hit anti-bot challenge, trying next region...`);
+          continue;
+        }
+        break;
+      }
     }
     console.log(`Ping result for ${accountName}:`, result);
 
