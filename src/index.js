@@ -2140,6 +2140,33 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
           };
         }
 
+        let isBotChallenge = pageTitle.toLowerCase().includes('just a moment');
+        if (!isBotChallenge) {
+          try {
+            isBotChallenge = await p.evaluate(() => {
+              const text = (document.body ? document.body.innerText : '').toLowerCase();
+              return text.includes('verify you are human') ||
+                     text.includes('checking your browser before accessing') ||
+                     !!document.querySelector('#challenge-running, #challenge-form, iframe[src*="challenges.cloudflare.com"]');
+            });
+          } catch (e) {}
+        }
+
+        if (isBotChallenge) {
+          return {
+            success: false,
+            url: currentLoc,
+            pageTitle,
+            accountSnippet: '',
+            actionExecuted: false,
+            threadDiscoveryMethod,
+            cleanedUpSpamCount,
+            isCustomTask,
+            invalidCachedChat: false,
+            stepError: 'Blocked by Cloudflare anti-bot challenge ("Just a moment...") on claude.ai.'
+          };
+        }
+
         try {
           accountSnippet = await p.evaluate(() => {
             const btn = document.querySelector('button[aria-haspopup="menu"]');
