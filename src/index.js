@@ -2581,7 +2581,7 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
       });
 
       const pollStart = Date.now();
-      while (Date.now() - pollStart < 55000) {
+      while (Date.now() - pollStart < 140000) {
         await new Promise(r => setTimeout(r, 1500));
         const stRes = await stub.fetch(`http://task-scheduler/runner/status?jobId=${encodeURIComponent(jobId)}`);
         if (stRes.ok) {
