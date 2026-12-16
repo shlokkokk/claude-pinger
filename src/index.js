@@ -1105,6 +1105,58 @@ export class TaskScheduler {
         pendingTasks: storedTasks
       }), { headers: { 'Content-Type': 'application/json' } });
     }
+    if (url.pathname === '/runner/enqueue' && request.method === 'POST') {
+      if (!this.runnerJobs) this.runnerJobs = new Map();
+      if (!this.runnerResults) this.runnerResults = new Map();
+      const now = Date.now();
+      for (const [k, v] of this.runnerJobs.entries()) {
+        if (now - v.createdAt > 180000) this.runnerJobs.delete(k);
+      }
+      for (const [k, v] of this.runnerResults.entries()) {
+        if (now - v.completedAt > 180000) this.runnerResults.delete(k);
+      }
+      const job = await request.json();
+      const jobId = job.jobId || `job_${now}_${Math.random().toString(36).slice(2, 7)}`;
+      this.runnerJobs.set(jobId, { jobId, payload: job.payload || {}, createdAt: now, claimed: false });
+      return new Response(JSON.stringify({ success: true, jobId }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.pathname === '/runner/next' && request.method === 'GET') {
+      if (!this.runnerJobs) this.runnerJobs = new Map();
+      const now = Date.now();
+      let nextJob = null;
+      for (const [k, v] of this.runnerJobs.entries()) {
+        if (now - v.createdAt > 180000) {
+          this.runnerJobs.delete(k);
+          continue;
+        }
+        if (!v.claimed) {
+          v.claimed = true;
+          nextJob = { jobId: v.jobId, payload: v.payload };
+          break;
+        }
+      }
+      return new Response(JSON.stringify({ success: true, job: nextJob }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.pathname === '/runner/result' && request.method === 'POST') {
+      if (!this.runnerJobs) this.runnerJobs = new Map();
+      if (!this.runnerResults) this.runnerResults = new Map();
+      const body = await request.json();
+      if (body && body.jobId) {
+        this.runnerJobs.delete(body.jobId);
+        this.runnerResults.set(body.jobId, { result: body.result, completedAt: Date.now() });
+      }
+      return new Response(JSON.stringify({ success: true }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.pathname === '/runner/status' && request.method === 'GET') {
+      if (!this.runnerResults) this.runnerResults = new Map();
+      const jobId = url.searchParams.get('jobId');
+      const entry = jobId ? this.runnerResults.get(jobId) : null;
+      if (entry) {
+        this.runnerResults.delete(jobId);
+        return new Response(JSON.stringify({ done: true, result: entry.result }), { headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ done: false }), { headers: { 'Content-Type': 'application/json' } });
+    }
     return new Response('Not Found', { status: 404 });
   }
 }
@@ -1705,6 +1757,32 @@ export default {
       return new Response('Method Not Allowed', { status: 405, headers: corsHeaders });
     }
 
+    if (pathname === '/api/runner/next' || pathname === '/api/runner/result') {
+      const secret = env.ORACLE_RUNNER_SECRET;
+      if (!secret || request.headers.get('Authorization') !== `Bearer ${secret}`) {
+        return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (!env.TASK_SCHEDULER) {
+        return new Response(JSON.stringify({ error: 'TASK_SCHEDULER not bound' }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+      }
+      const id = env.TASK_SCHEDULER.idFromName('global_task_scheduler');
+      const stub = env.TASK_SCHEDULER.get(id);
+      if (pathname === '/api/runner/next' && request.method === 'GET') {
+        const res = await stub.fetch('http://task-scheduler/runner/next');
+        return new Response(await res.text(), { status: res.status, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (pathname === '/api/runner/result' && request.method === 'POST') {
+        const body = await request.text();
+        const res = await stub.fetch('http://task-scheduler/runner/result', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body
+        });
+        return new Response(await res.text(), { status: res.status, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response('Method Not Allowed', { status: 405 });
+    }
+
     // DISPATCH QUEUED TASK DIRECTLY API
     if (pathname === '/api/queue/dispatch') {
       const corsHeaders = {
@@ -1906,7 +1984,8 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
 
   const TOKEN = env && env.BROWSERLESS_TOKEN;
   const ORACLE_RUNNER_URL = env && env.ORACLE_RUNNER_URL ? env.ORACLE_RUNNER_URL.replace(/\/+$/, '') : null;
-  if (!TOKEN && !ORACLE_RUNNER_URL) {
+  const USE_RUNNER_QUEUE = (ORACLE_RUNNER_URL === 'queue' || (!ORACLE_RUNNER_URL && Boolean(env && env.ORACLE_RUNNER_SECRET))) && Boolean(env && env.TASK_SCHEDULER);
+  if (!TOKEN && !ORACLE_RUNNER_URL && !USE_RUNNER_QUEUE) {
     const noTokenErr = 'BROWSERLESS_TOKEN secret is not set in Cloudflare secrets.';
     if (queuedTask && env && env.TASK_QUEUE && accountId) {
       try {
@@ -2482,7 +2561,41 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
   try {
     let result = null;
 
-    if (ORACLE_RUNNER_URL) {
+    if (USE_RUNNER_QUEUE) {
+      const id = env.TASK_SCHEDULER.idFromName('global_task_scheduler');
+      const stub = env.TASK_SCHEDULER.get(id);
+      const jobId = `job_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      await stub.fetch('http://task-scheduler/runner/enqueue', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jobId,
+          payload: {
+            accountId,
+            targetCustomUrl,
+            directChatUrlHint: effectiveChatUrlHint || null,
+            promptToSend,
+            isCustomTask
+          }
+        })
+      });
+
+      const pollStart = Date.now();
+      while (Date.now() - pollStart < 55000) {
+        await new Promise(r => setTimeout(r, 1500));
+        const stRes = await stub.fetch(`http://task-scheduler/runner/status?jobId=${encodeURIComponent(jobId)}`);
+        if (stRes.ok) {
+          const stData = await stRes.json();
+          if (stData.done) {
+            result = stData.result;
+            break;
+          }
+        }
+      }
+      if (!result) {
+        result = { success: false, stepError: 'Oracle runner timed out waiting for job completion.' };
+      }
+    } else if (ORACLE_RUNNER_URL) {
       const runnerHeaders = { 'Content-Type': 'application/json' };
       if (env.ORACLE_RUNNER_SECRET) {
         runnerHeaders['Authorization'] = `Bearer ${env.ORACLE_RUNNER_SECRET}`;
