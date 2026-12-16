@@ -1970,16 +1970,15 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
           throw new Error('No browser page available');
         }
 
+        try {
+          await p.emulateTimezone('Asia/Kolkata');
+        } catch (tzErr) {}
+
         await p.setExtraHTTPHeaders({
           'accept-language': 'en-US,en;q=0.9'
         });
 
-        try {
-          const rawUa = browser ? await browser.userAgent() : '';
-          if (rawUa) {
-            await p.setUserAgent(rawUa.replace(/HeadlessChrome/g, 'Chrome'));
-          }
-        } catch (uaErr) {}
+        await p.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36');
         
         await p.evaluateOnNewDocument(() => {
           Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
