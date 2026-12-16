@@ -2737,7 +2737,11 @@ export async function handleDiscordInteractions(request, env, ctx, helpers) {
     if (modalId.startsWith('modal_update_session_')) {
       const accId = parseInt(modalId.replace('modal_update_session_', ''), 10) || 1;
       const targetAcc = accounts.find(a => a.id === accId) || { name: `Account #${accId}`, id: accId };
-      const rawKey = modalValues.session_key || '';
+      const rawKey = (modalValues.session_key || '')
+        .trim()
+        .replace(/^sessionKey=/i, '')
+        .replace(/^["']|["']$/g, '')
+        .trim();
 
       if (!rawKey || rawKey.length < 20) {
         return new Response(JSON.stringify({
