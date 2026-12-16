@@ -1905,7 +1905,8 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
   }
 
   const TOKEN = env && env.BROWSERLESS_TOKEN;
-  if (!TOKEN) {
+  const ORACLE_RUNNER_URL = env && env.ORACLE_RUNNER_URL ? env.ORACLE_RUNNER_URL.replace(/\/+$/, '') : null;
+  if (!TOKEN && !ORACLE_RUNNER_URL) {
     const noTokenErr = 'BROWSERLESS_TOKEN secret is not set in Cloudflare secrets.';
     if (queuedTask && env && env.TASK_QUEUE && accountId) {
       try {
@@ -2479,6 +2480,31 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
   `;
 
   try {
+    let result = null;
+
+    if (ORACLE_RUNNER_URL) {
+      const runnerHeaders = { 'Content-Type': 'application/json' };
+      if (env.ORACLE_RUNNER_SECRET) {
+        runnerHeaders['Authorization'] = `Bearer ${env.ORACLE_RUNNER_SECRET}`;
+      }
+      const runnerRes = await fetch(`${ORACLE_RUNNER_URL}/run`, {
+        method: 'POST',
+        headers: runnerHeaders,
+        body: JSON.stringify({
+          accountId,
+          targetCustomUrl,
+          directChatUrlHint: effectiveChatUrlHint || null,
+          promptToSend,
+          isCustomTask
+        })
+      });
+      if (!runnerRes.ok) {
+        const errTxt = await runnerRes.text();
+        result = { success: false, status: runnerRes.status, error: errTxt, stepError: errTxt };
+      } else {
+        result = await runnerRes.json();
+      }
+    } else {
     const configuredEndpoint = env?.BROWSERLESS_URL ? env.BROWSERLESS_URL.replace(/\/+$/, '') : null;
     const browserlessEndpoints = configuredEndpoint
       ? [configuredEndpoint]
@@ -2488,7 +2514,6 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
           'https://production-ams.browserless.io/function'
         ];
 
-    let result = null;
     for (let epIdx = 0; epIdx < browserlessEndpoints.length; epIdx++) {
       const endpointBase = browserlessEndpoints[epIdx];
       let response = null;
@@ -2545,6 +2570,7 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
         }
         break;
       }
+    }
     }
     console.log(`Ping result for ${accountName}:`, result);
 
