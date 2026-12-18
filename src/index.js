@@ -1864,7 +1864,7 @@ export default {
 export async function pruneAccountChats(env, accountId) {
   const acc = getAccountCredentials(env, accountId);
   if (!acc || !acc.key) return 0;
-  const res = await pingClaudeAccount(env, acc.name, acc.key, null, acc.id);
+  const res = await pingClaudeAccount(env, acc.name, acc.key, null, acc.id, null, null, { pruneOnly: true });
   return res?.cleanedUpSpamCount || 0;
 }
 
@@ -1927,11 +1927,12 @@ async function pingAllClaudeAccounts(env) {
   return pingAccountsList(env, accounts);
 }
 
-export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHint, accountId, currentSlotNumber = null, targetTaskId = null) {
+export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHint, accountId, currentSlotNumber = null, targetTaskId = null, options = {}) {
+  const pruneOnly = Boolean(options && options.pruneOnly);
   // 1. Resolve eligible queued task for this account
   let queuedTask = null;
   let allTasks = [];
-  if (env && env.TASK_QUEUE && accountId) {
+  if (!pruneOnly && env && env.TASK_QUEUE && accountId) {
     try {
       allTasks = await getAccountTasks(env, accountId);
       const queuedTasks = allTasks.filter(t => t.status === 'queued' || (targetTaskId && t.id === targetTaskId));
@@ -2022,8 +2023,8 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
     } catch { }
   }
 
-  let effectiveChatUrlHint = chatUrlHint;
-  if (!effectiveChatUrlHint && env && env.TASK_QUEUE && accountId) {
+  let effectiveChatUrlHint = pruneOnly ? null : chatUrlHint;
+  if (!pruneOnly && env && env.TASK_QUEUE && accountId) {
     try {
       const kvChat = await env.TASK_QUEUE.get(`account_default_chat_${accountId}`);
       if (kvChat && kvChat.startsWith('https://claude.ai/chat/')) {
@@ -2575,7 +2576,8 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
             targetCustomUrl,
             directChatUrlHint: effectiveChatUrlHint || null,
             promptToSend,
-            isCustomTask
+            isCustomTask,
+            pruneOnly
           }
         })
       });
@@ -2608,7 +2610,8 @@ export async function pingClaudeAccount(env, accountName, sessionKey, chatUrlHin
           targetCustomUrl,
           directChatUrlHint: effectiveChatUrlHint || null,
           promptToSend,
-          isCustomTask
+          isCustomTask,
+          pruneOnly
         })
       });
       if (!runnerRes.ok) {
